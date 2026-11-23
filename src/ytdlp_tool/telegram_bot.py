@@ -10,6 +10,7 @@ import time
 import threading
 import traceback
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,10 +93,10 @@ def parse(text):
         pass
     return None
 
-def api(token, method, params):
+def api(token, method, params, *, timeout=55):
     body = urlencode(params).encode()
     req = Request("https://api.telegram.org/bot" + token + "/" + method, data=body)
-    with urlopen(req, timeout=55) as f:
+    with urlopen(req, timeout=timeout) as f:
         data = json.load(f)
     if not data.get("ok"):
         raise RuntimeError("Telegram API failed")
@@ -124,6 +125,10 @@ def send(token, chat, text, *, keyboard=None):
     result = api(token, "sendMessage", params)
     record_delivery("sendMessage", result)
     return result
+
+
+COMMAND_KEYBOARD = {"keyboard": [[{"text": "/help"}, {"text": "/status"}]],
+                    "resize_keyboard": True, "is_persistent": True}
 
 
 FORMAT_LABELS = {
@@ -523,7 +528,6 @@ def _handle_choose(ctx, uid, chat, mode):
 
 def _handle_download(ctx, uid, chat, mode, url):
     """audio / video / subs / transcribe / transcript / txt / srt / ig_txt / ig_srt."""
-    send(ctx.token, chat, f"Processing #{uid}.")
     folder = _job_folder(ctx, uid)
     command_mode = {
         "txt": "transcript", "srt": "transcript",
@@ -568,7 +572,7 @@ def dispatch_job(ctx, uid, chat, mode, url):
             for job_id, kind, state in rows
         ) or "No downloads yet. Send a link to get started.")
     elif mode == "help":
-        send(ctx.token, chat, HELP_TEXT)
+        send(ctx.token, chat, HELP_TEXT, keyboard=COMMAND_KEYBOARD)
     elif mode == "invalid":
         send(ctx.token, chat, INVALID_TEXT)
     elif mode == "ig_story":
@@ -607,6 +611,30 @@ def failure_notice(mode, exc):
     return "Job failed. Contact operator."
 
 
+@contextmanager
+def typing_indicator(token, chat, *, enabled):
+    if not enabled:
+        yield
+        return
+
+    stop = threading.Event()
+
+    def refresh():
+        while not stop.is_set():
+            try:
+                api(token, "sendChatAction", {"chat_id": chat, "action": "typing"}, timeout=3)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            stop.wait(4)
+
+    thread = threading.Thread(target=refresh, name="telegram-typing", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+
+
 def process_job(ctx, job):
     uid, chat, mode, url = job
     claimed = ctx.db.execute("UPDATE jobs SET state='running' WHERE update_id=? AND state='pending'", (uid,))
@@ -617,7 +645,8 @@ def process_job(ctx, job):
     try:
         binding = _delivery_job.set((ctx.db, uid))
         try:
-            failure = dispatch_job(ctx, uid, chat, mode, url)
+            with typing_indicator(ctx.token, chat, enabled=bool(url)):
+                failure = dispatch_job(ctx, uid, chat, mode, url)
         finally:
             _delivery_job.reset(binding)
         if failure:

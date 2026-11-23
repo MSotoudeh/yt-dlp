@@ -11,7 +11,7 @@ $env:YTDL_ALLOWED_CHAT_IDS = '<YOUR_PRIVATE_TELEGRAM_CHAT_ID>'
 & .\output\chatgpt\asr-venv\Scripts\python.exe -m ytdlp_tool.telegram_bot --python .\output\chatgpt\asr-venv\Scripts\python.exe --model-dir .\output\chatgpt\asr-models
 ```
 
-Use `/status` for the latest five media requests in this chat. Menus and button presses are handled while one background worker processes media. After a selection, the menu becomes a confirmation showing the chosen output and job ID. A link in a media caption also works. After a service restart, an interrupted request can be submitted again.
+Send `/start` or `/help` to open the command keyboard with `/help` and `/status`. Use `/status` for the latest five media requests in this chat. The bot shows Telegram’s typing indicator while it processes a link and prepares the result. Menus and button presses are handled while one background worker processes media. After a selection, the menu becomes a confirmation showing the chosen output and job ID. A link in a media caption also works. After a service restart, an interrupted request can be submitted again.
 
 ## YouTube transcript-first behavior
 
