@@ -43,7 +43,7 @@ def parse(text):
         except ValueError:
             return None
         mode = ("/choose" if host in YOUTUBE_HOSTS
-                else "/ig_choose" if host in INSTAGRAM_HOSTS
+                else "/ig_caption" if host in INSTAGRAM_HOSTS
                 else "/x_post" if host in X_HOSTS
                 else "/li_post" if host in LINKEDIN_HOSTS else "/audio")
         parts = [mode, parts[0]]
@@ -137,7 +137,8 @@ FORMAT_LABELS = {
     "ig_caption": "Post media and caption", "ig_txt": "Speech (TXT)", "ig_srt": "Speech (SRT)",
 }
 YOUTUBE_OPTIONS = (("txt", "srt"), ("audio", "video"))
-INSTAGRAM_OPTIONS = (("ig_caption",), ("ig_txt", "ig_srt"))
+INSTAGRAM_OPTIONS = (("ig_txt", "ig_srt"),)
+SPEECH_OPTIONS_OPENED = "Choose a speech format."
 FORMAT_OPTIONS = {"youtube": YOUTUBE_OPTIONS, "instagram": INSTAGRAM_OPTIONS}
 
 
@@ -147,13 +148,17 @@ def format_keyboard(request_id, platform="youtube"):
         for row in FORMAT_OPTIONS[platform]
     ]}
 
-def send_caption_text(token, chat, caption):
+def send_caption_text(token, chat, caption, *, keyboard=None):
     """Send full original Unicode caption without Telegram's 4096 UTF-16 limit truncation."""
     if not caption:
         raise ValueError("Cannot send an empty caption")
     # 1800 code points are < 4096 UTF-16 units, even if every char is astral.
     for pos in range(0, len(caption), 1800):
-        send(token, chat, caption[pos:pos + 1800])
+        chunk_keyboard = keyboard if pos + 1800 >= len(caption) else None
+        if chunk_keyboard is None:
+            send(token, chat, caption[pos:pos + 1800])
+        else:
+            send(token, chat, caption[pos:pos + 1800], keyboard=chunk_keyboard)
 
 
 def upload(token, chat, path):
@@ -288,11 +293,14 @@ def ingest_callback(db, item):
         choice_host = urlsplit(choice[2]).hostname if choice else None
         matching_platform = (
             (choice_host in YOUTUBE_HOSTS and any(fmt in row for row in YOUTUBE_OPTIONS))
-            or (choice_host in INSTAGRAM_HOSTS and any(fmt in row for row in INSTAGRAM_OPTIONS))
+            or (choice_host in INSTAGRAM_HOSTS
+                and (fmt in {"ig_options", "ig_caption"} or any(fmt in row for row in INSTAGRAM_OPTIONS)))
         )
         if choice and choice[0] == chat_id and choice[1] == sender and matching_platform:
             if choice[3]:
                 message = "A format has already been selected for this link."
+            elif fmt == "ig_options":
+                message = SPEECH_OPTIONS_OPENED
             else:
                 change = db.execute(
                     "UPDATE format_choices SET selected=? WHERE request_id=? AND selected IS NULL",
@@ -332,7 +340,7 @@ def ingest(db, item):
             parsed = parse(candidate.group(0))
     parsed = parsed or ("invalid", "")
     db.execute("INSERT OR IGNORE INTO jobs(update_id,chat,mode,url) VALUES (?,?,?,?)", (uid, chat, *parsed))
-    if parsed[0] in {"choose", "ig_choose"}:
+    if parsed[0] in {"choose", "ig_choose", "ig_caption"}:
         requester = (msg.get("from") or {}).get("id")
         if requester is None and (msg.get("chat") or {}).get("type") == "private":
             requester = chat
@@ -354,7 +362,7 @@ INSTAGRAM_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm"}
 
 HELP_TEXT = (
     "YouTube: send a link to choose text, subtitles, audio or video.\n"
-    "Instagram: send a public post or Reel to choose media and caption, spoken text, or spoken subtitles.\n"
+    "Instagram: send a public post or Reel for its media and caption. Video results offer optional speech subtitles.\n"
     "X and LinkedIn: send a public post for its media and written text.\n"
     "Use /status to see your recent requests."
 )
@@ -499,13 +507,25 @@ def _handle_ig_caption(ctx, uid, chat, url):
             raise RuntimeError((media_proc.stderr or "media not accessible")[-220:])
         send_instagram_media(ctx.token, chat, media_paths)
     except Exception as media_exc:
-        media_error = str(media_exc)[-230:]
+        media_error = str(media_exc).replace(ctx.token, "[redacted]")[-230:]
         send(ctx.token, chat, "Instagram media unavailable: " + media_error)
+    video_available = any(path.suffix.lower() in {".mp4", ".mov", ".webm"} for path in media_paths)
+    reel = urlsplit(url).path.split("/")[1] in {"reel", "reels", "tv"}
+    speech_button = None
+    if (video_available or reel) and ctx.db.execute(
+        "SELECT 1 FROM format_choices WHERE request_id=? AND chat=? AND selected IS NULL", (uid, chat)
+    ).fetchone():
+        speech_button = {"inline_keyboard": [[
+            {"text": "↩ گزینه‌های گفتار", "callback_data": f"fmt:ig_options:{uid}"}
+        ]]}
     if written:
-        send_caption_text(ctx.token, chat, written)
+        if speech_button is None:
+            send_caption_text(ctx.token, chat, written)
+        else:
+            send_caption_text(ctx.token, chat, written, keyboard=speech_button)
         return media_error
     detail = (caption_proc.stderr or "no written caption available")[-220:]
-    send(ctx.token, chat, "Instagram written caption unavailable: " + detail)
+    send(ctx.token, chat, "Instagram written caption unavailable: " + detail, keyboard=speech_button)
     if media_error is not None:
         return ("Instagram media and written caption unavailable: " + media_error + "; caption: " + detail)[:300]
     return None
@@ -693,15 +713,27 @@ def _ingest_updates(token, db, allowed, updates):
                     })
                 except Exception as exc:
                     _log(f"answerCallbackQuery failed ({type(exc).__name__})")
-                if response and response.endswith(f" queued as #{update['update_id']}.") and payload.get("message_id"):
-                    try:
-                        api(token, "editMessageText", {
-                            "chat_id": chat_id, "message_id": payload["message_id"],
-                            "text": response,
-                            "reply_markup": json.dumps({"inline_keyboard": []}),
+                message_id = payload.get("message_id")
+                if not message_id or not response:
+                    continue
+                callback_data = update["callback_query"].get("data") or ""
+                edit_params = {"chat_id": chat_id, "message_id": message_id}
+                try:
+                    if response == SPEECH_OPTIONS_OPENED:
+                        request_id = callback_data.rsplit(":", 1)[-1]
+                        api(token, "editMessageReplyMarkup", {
+                            **edit_params, "reply_markup": json.dumps(format_keyboard(request_id, "instagram")),
                         })
-                    except Exception as exc:
-                        _log(f"Could not clear selection buttons ({type(exc).__name__})")
+                    elif response.endswith(f" queued as #{update['update_id']}."):
+                        markup = json.dumps({"inline_keyboard": []})
+                        if callback_data.startswith(("fmt:ig_txt:", "fmt:ig_srt:")):
+                            api(token, "editMessageReplyMarkup", {**edit_params, "reply_markup": markup})
+                        else:
+                            api(token, "editMessageText", {
+                                **edit_params, "text": response, "reply_markup": markup,
+                            })
+                except Exception as exc:
+                    _log(f"Could not update selection buttons ({type(exc).__name__})")
         else:
             # Record rejected IDs so the polling offset advances without allowing work.
             db.execute("INSERT OR IGNORE INTO jobs(update_id,chat,mode,url,state) VALUES (?,?,?,?,?)",
