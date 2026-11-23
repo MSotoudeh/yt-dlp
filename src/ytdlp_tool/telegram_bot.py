@@ -126,22 +126,21 @@ def send(token, chat, text, *, keyboard=None):
     return result
 
 
+FORMAT_LABELS = {
+    "txt": "Transcript (TXT)", "srt": "Timed subtitles (SRT)",
+    "audio": "Audio file", "video": "Video file",
+    "ig_caption": "Post media and caption", "ig_txt": "Speech (TXT)", "ig_srt": "Speech (SRT)",
+}
+YOUTUBE_OPTIONS = (("txt", "srt"), ("audio", "video"))
+INSTAGRAM_OPTIONS = (("ig_caption",), ("ig_txt", "ig_srt"))
+FORMAT_OPTIONS = {"youtube": YOUTUBE_OPTIONS, "instagram": INSTAGRAM_OPTIONS}
+
+
 def format_keyboard(request_id, platform="youtube"):
-    if platform == "instagram":
-        return {"inline_keyboard": [
-            [{"text": "Post media and caption", "callback_data": f"fmt:ig_caption:{request_id}"}],
-            [
-                {"text": "Speech TXT", "callback_data": f"fmt:ig_txt:{request_id}"},
-                {"text": "Speech SRT", "callback_data": f"fmt:ig_srt:{request_id}"},
-            ],
-        ]}
-    return {"inline_keyboard": [[
-        {"text": "Transcript (TXT)", "callback_data": f"fmt:txt:{request_id}"},
-        {"text": "Timed subtitles (SRT)", "callback_data": f"fmt:srt:{request_id}"},
-    ], [
-        {"text": "Audio file", "callback_data": f"fmt:audio:{request_id}"},
-        {"text": "Video file", "callback_data": f"fmt:video:{request_id}"},
-    ]]}
+    return {"inline_keyboard": [
+        [{"text": FORMAT_LABELS[mode], "callback_data": f"fmt:{mode}:{request_id}"} for mode in row]
+        for row in FORMAT_OPTIONS[platform]
+    ]}
 
 def send_caption_text(token, chat, caption):
     """Send full original Unicode caption without Telegram's 4096 UTF-16 limit truncation."""
@@ -272,7 +271,7 @@ def ingest_callback(db, item):
     chat = (callback.get("message") or {}).get("chat") or {}
     chat_id = chat.get("id")
     sender = (callback.get("from") or {}).get("id")
-    match = re.fullmatch(r"fmt:(txt|srt|audio|video|ig_caption|ig_txt|ig_srt):([0-9]+)", callback.get("data") or "")
+    match = re.fullmatch(r"fmt:([a-z_]+):([0-9]+)", callback.get("data") or "")
     message = "Invalid or expired format selection."
     selected = None
     if match and chat_id is not None and sender is not None:
@@ -283,8 +282,8 @@ def ingest_callback(db, item):
         ).fetchone()
         choice_host = urlsplit(choice[2]).hostname if choice else None
         matching_platform = (
-            (fmt in {"txt", "srt", "audio", "video"} and choice_host in YOUTUBE_HOSTS)
-            or (fmt in {"ig_caption", "ig_txt", "ig_srt"} and choice_host in INSTAGRAM_HOSTS)
+            (choice_host in YOUTUBE_HOSTS and any(fmt in row for row in YOUTUBE_OPTIONS))
+            or (choice_host in INSTAGRAM_HOSTS and any(fmt in row for row in INSTAGRAM_OPTIONS))
         )
         if choice and choice[0] == chat_id and choice[1] == sender and matching_platform:
             if choice[3]:
@@ -300,7 +299,7 @@ def ingest_callback(db, item):
                         (uid, chat_id, fmt, choice[2]),
                     )
                     selected = fmt
-                    message = "Format " + fmt.upper() + " selected."
+                    message = f"{FORMAT_LABELS[fmt]} queued as #{uid}."
                 else:
                     message = "A format has already been selected for this link."
     if not selected:
@@ -320,7 +319,7 @@ def ingest(db, item):
     chat = (msg.get("chat") or {}).get("id")
     if chat is None:
         return
-    raw = msg.get("text", "")
+    raw = msg.get("text") or msg.get("caption") or ""
     parsed = parse(raw)
     if parsed is None:
         candidate = re.search(r'https://(?:(?:www|mobile|[a-z]{2,3})\.)?(?:youtu\.be|youtube\.com|vimeo\.com|instagram\.com|x\.com|twitter\.com|linkedin\.com)/[^\s<>]+', raw, re.I)
@@ -512,7 +511,8 @@ def _handle_choose(ctx, uid, chat, mode):
         "SELECT requester FROM format_choices WHERE request_id=? AND chat=?", (uid, chat),
     ).fetchone()
     if not choice:
-        raise RuntimeError("Format selection requires an identified sender")
+        send(ctx.token, chat, "Send the link from your Telegram account to open the menu.")
+        return None
     if mode == "ig_choose":
         send(ctx.token, chat, "What would you like from this Instagram post?",
              keyboard=format_keyboard(uid, "instagram"))
@@ -523,7 +523,7 @@ def _handle_choose(ctx, uid, chat, mode):
 
 def _handle_download(ctx, uid, chat, mode, url):
     """audio / video / subs / transcribe / transcript / txt / srt / ig_txt / ig_srt."""
-    send(ctx.token, chat, "Job accepted: " + str(uid))
+    send(ctx.token, chat, f"Processing #{uid}.")
     folder = _job_folder(ctx, uid)
     command_mode = {
         "txt": "transcript", "srt": "transcript",
@@ -534,14 +534,12 @@ def _handle_download(ctx, uid, chat, mode, url):
         cmd += ["--model", "large-v3", "--model-dir", ctx.model_dir]
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
         cmd += ["--format", "srt" if mode.endswith("srt") else "txt"]
-    structured = command_mode in {"transcript", "ig-speech"}
-    if structured:
-        cmd.append("--json")
+    cmd.append("--json")
     proc = _run_cli(cmd, 3600)
     if proc.returncode:
         raise RuntimeError((proc.stderr or "processing failed")[-300:])
-    result = json.loads(proc.stdout) if structured else {}
-    names = [Path(p) for p in result["files"]] if structured else [p for p in folder.rglob("*") if p.is_file()]
+    result = json.loads(proc.stdout)
+    names = [Path(p) for p in result["files"]]
     if command_mode in ("transcribe", "transcript", "ig-speech"):
         names = [p for p in names if p.suffix in (".srt", ".txt")]
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
@@ -549,10 +547,10 @@ def _handle_download(ctx, uid, chat, mode, url):
         names = [p for p in names if p.suffix == "." + selected_ext]
     if not names:
         raise RuntimeError("No output files produced")
-    for path in names[:4]:
+    for path in names:
         upload(ctx.token, chat, path)
     source = result.get("source")
-    send(ctx.token, chat, "Completed job " + str(uid) + (("; source=" + source) if source else ""))
+    send(ctx.token, chat, f"Delivered #{uid}." + (f" Source: {source}." if source else ""))
     return None
 
 
@@ -560,11 +558,15 @@ def dispatch_job(ctx, uid, chat, mode, url):
     """Run one job. Returns a failure description for a partially failed job, else None."""
     if mode == "status":
         rows = ctx.db.execute(
-            "SELECT update_id,mode,state FROM jobs WHERE chat=? AND mode != 'status' ORDER BY update_id DESC LIMIT 5",
-            (chat,),
+            "SELECT update_id,mode,state FROM jobs WHERE chat=? AND mode NOT IN "
+            "('status','help','invalid','ignored','choose','ig_choose','ig_story') "
+            "ORDER BY update_id DESC LIMIT 5", (chat,),
         ).fetchall()
-        send(ctx.token, chat, "\n".join(f"#{uid} · {kind} · {state}" for uid, kind, state in rows)
-             or "No requests yet. Send a link to get started.")
+        send(ctx.token, chat, "\n".join(
+            f"#{job_id} · {FORMAT_LABELS.get(kind, kind.replace('_', ' ').capitalize())} · "
+            f"{'queued' if state == 'pending' else state}"
+            for job_id, kind, state in rows
+        ) or "No downloads yet. Send a link to get started.")
     elif mode == "help":
         send(ctx.token, chat, HELP_TEXT)
     elif mode == "invalid":
@@ -618,15 +620,18 @@ def process_job(ctx, job):
             failure = dispatch_job(ctx, uid, chat, mode, url)
         finally:
             _delivery_job.reset(binding)
+        if failure:
+            failure = failure.replace(ctx.token, "[redacted]")
         ctx.db.execute(
             "UPDATE jobs SET state=?,error=? WHERE update_id=?",
             ("failed" if failure else "done", failure, uid),
         )
         _log(f"job {uid} mode={mode} {'failed: ' + failure if failure else 'done'}")
     except Exception as exc:
-        ctx.db.execute("UPDATE jobs SET state='failed',error=? WHERE update_id=?", (str(exc)[:300], uid))
+        detail = str(exc).replace(ctx.token, "[redacted]")[:300]
+        ctx.db.execute("UPDATE jobs SET state='failed',error=? WHERE update_id=?", (detail, uid))
         ctx.db.commit()
-        _log(f"job {uid} mode={mode} failed: {str(exc)[:300]}")
+        _log(f"job {uid} mode={mode} failed: {detail}")
         try:
             send(ctx.token, chat, failure_notice(mode, exc))
         except Exception as send_exc:
@@ -652,10 +657,11 @@ def _ingest_updates(token, db, allowed, updates):
                     })
                 except Exception as exc:
                     _log(f"answerCallbackQuery failed ({type(exc).__name__})")
-                if response and response.startswith("Format ") and response.endswith(" selected.") and payload.get("message_id"):
+                if response and response.endswith(f" queued as #{update['update_id']}.") and payload.get("message_id"):
                     try:
-                        api(token, "editMessageReplyMarkup", {
+                        api(token, "editMessageText", {
                             "chat_id": chat_id, "message_id": payload["message_id"],
+                            "text": response,
                             "reply_markup": json.dumps({"inline_keyboard": []}),
                         })
                     except Exception as exc:

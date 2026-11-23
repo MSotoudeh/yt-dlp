@@ -145,7 +145,7 @@ def build_command_parser() -> argparse.ArgumentParser:
     ig_speech.add_argument("--model-dir", type=Path, default=None)
     ig_speech.add_argument("--cpu-threads", type=int, default=8)
     _add_output_dir(ig_speech)
-    for command in (transcript, lipost, xpost, ig_speech):
+    for command in (subs, video, audio, transcript, lipost, xpost, ig_speech):
         command.add_argument("--json", action="store_true", help="Emit structured file results")
 
     transcribe = sub.add_parser("transcribe", help="Download audio and transcribe speech to TXT/SRT")
@@ -156,6 +156,7 @@ def build_command_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--video", action="store_true", help="Also download original video")
     transcribe.add_argument("--cpu-threads", type=int, default=8)
     _add_output_dir(transcribe)
+    transcribe.add_argument("--json", action="store_true", help="Emit structured file results")
 
     thumb = sub.add_parser("thumbnail", help="Download thumbnail only")
     thumb.add_argument("url")
@@ -298,6 +299,8 @@ def _run_command(argv: list[str]) -> int:
         result = download_subtitle(
             args.url, args.lang, args.output_format, args.output_dir,
         )
+        if args.json:
+            return _json_files([result.path], source=result.source, language=result.language)
         print(f"Saved: {result.path}")
         print(f"Language: {result.language} ({result.source})")
         return 0
@@ -379,13 +382,17 @@ def _run_command(argv: list[str]) -> int:
         return 0
 
     if args.command == "video":
-        _print_file_result(download_video(args.url, args.output_dir, args.format_selector))
+        result = download_video(args.url, args.output_dir, args.format_selector)
+        if args.json:
+            return _json_files([result.path])
+        _print_file_result(result)
         return 0
 
     if args.command == "audio":
-        _print_file_result(download_audio(
-            args.url, args.output_dir, args.codec, args.quality,
-        ))
+        result = download_audio(args.url, args.output_dir, args.codec, args.quality)
+        if args.json:
+            return _json_files([result.path])
+        _print_file_result(result)
         return 0
 
     if args.command == "transcribe":
@@ -394,6 +401,11 @@ def _run_command(argv: list[str]) -> int:
             model_dir=args.model_dir, download_original_video=args.video,
             cpu_threads=args.cpu_threads,
         )
+        if args.json:
+            paths = [result.txt_path, result.srt_path, result.audio_path]
+            if result.video_path:
+                paths.append(result.video_path)
+            return _json_files(paths, source="asr", language=result.language)
         print(f"Text: {result.txt_path}")
         print(f"Subtitles: {result.srt_path}")
         print(f"Audio: {result.audio_path}")
