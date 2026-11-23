@@ -90,3 +90,7 @@ Ops was once 14 commits ahead of GitHub with no backup. Push regularly:
 git status -sb      # "ahead N" means unpushed work
 git push
 ```
+
+## Delivery records
+
+SQLite table `deliveries` stores the job ID, Telegram message ID and method for each acknowledged message, document or album item. A process interruption between Telegram accepting a message and the local commit leaves its delivery uncertain. Check the chat before repeating an interrupted job.

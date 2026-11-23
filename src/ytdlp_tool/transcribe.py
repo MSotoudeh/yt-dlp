@@ -6,7 +6,10 @@ environments do not depend on particular PyAV keyword compatibility.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+import os
+import sysconfig
 from pathlib import Path
 import shutil
 import subprocess
@@ -103,9 +106,9 @@ def transcribe_media(
         )
     pcm = _decode_pcm(audio_path)
     cache = Path(model_dir) if model_dir else Path("output") / "asr-models"
-    try:
+    def recognize(device):
         whisper = WhisperModel(
-            model, device="cpu", compute_type="int8",
+            model, device=device, compute_type="int8_float16" if device == "cuda" else "int8",
             cpu_threads=cpu_threads, download_root=str(cache),
         )
         segments, info = whisper.transcribe(
@@ -116,6 +119,31 @@ def transcribe_media(
             (segment.start, segment.end, segment.text.strip())
             for segment in segments if segment.text.strip()
         ]
+        return captions, info
+
+    preference = os.environ.get("YTDLP_ASR_DEVICE", "cpu").lower()
+    if preference not in {"cpu", "auto"}:
+        raise ValueError("YTDLP_ASR_DEVICE must be cpu or auto")
+    try:
+        if preference == "auto":
+            try:
+                with ExitStack() as libraries:
+                    if os.name == "nt":
+                        import ctypes
+
+                        root = Path(sysconfig.get_path("purelib")) / "nvidia"
+                        for folder in sorted({dll.parent for dll in root.rglob("*.dll")}):
+                            libraries.enter_context(os.add_dll_directory(str(folder)))
+                        loaded = [ctypes.WinDLL(str(dll)) for name in (
+                            "cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll"
+                        ) for dll in root.rglob(name)]
+                    captions, info = recognize("cuda")
+                    if os.name == "nt":
+                        del loaded
+            except (RuntimeError, OSError, ValueError):
+                captions, info = recognize("cpu")
+        else:
+            captions, info = recognize("cpu")
     except Exception as exc:
         raise TranscriptionError(f"Whisper transcription failed: {exc}") from exc
 

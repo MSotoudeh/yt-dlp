@@ -10,6 +10,7 @@ import time
 import threading
 import traceback
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -100,11 +101,29 @@ def api(token, method, params):
         raise RuntimeError("Telegram API failed")
     return data["result"]
 
+_delivery_job = ContextVar("delivery_job", default=None)
+
+
+def record_delivery(method, result):
+    job = _delivery_job.get()
+    if job is None:
+        return
+    db, uid = job
+    messages = result if isinstance(result, list) else [result]
+    db.executemany(
+        "INSERT OR IGNORE INTO deliveries(update_id,message_id,method) VALUES(?,?,?)",
+        [(uid, msg["message_id"], method) for msg in messages if isinstance(msg, dict) and "message_id" in msg],
+    )
+    db.commit()
+
+
 def send(token, chat, text, *, keyboard=None):
     params = {"chat_id": chat, "text": text[:4000]}
     if keyboard is not None:
         params["reply_markup"] = json.dumps(keyboard)
-    return api(token, "sendMessage", params)
+    result = api(token, "sendMessage", params)
+    record_delivery("sendMessage", result)
+    return result
 
 
 def format_keyboard(request_id, platform="youtube"):
@@ -136,7 +155,7 @@ def send_caption_text(token, chat, caption):
 def upload(token, chat, path):
     if path.stat().st_size > 49 * 1024 * 1024:
         send(token, chat, "Output exceeds Telegram direct upload limit (50 MB): " + path.name)
-        return
+        raise ValueError("Output exceeds the bot upload limit")
     boundary = "ytdlp_" + uuid.uuid4().hex
     prefix = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat}\r\n"
               f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{path.name}\"\r\n"
@@ -149,6 +168,7 @@ def upload(token, chat, path):
         result = json.load(f)
     if not result.get("ok"):
         raise RuntimeError("Telegram sendDocument failed")
+    record_delivery("sendDocument", result["result"])
 
 
 def send_instagram_media(token, chat, paths):
@@ -220,6 +240,7 @@ def send_instagram_media(token, chat, paths):
             data = json.load(response)
         if not data.get("ok"):
             raise RuntimeError(f"Telegram {method} failed")
+        record_delivery(method, data["result"])
 
 
 def send_native_media(token, chat, paths):
@@ -239,6 +260,7 @@ def send_native_media(token, chat, paths):
 
 
 def setup(db):
+    db.execute("CREATE TABLE IF NOT EXISTS deliveries (update_id INTEGER NOT NULL, message_id INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(update_id,message_id))")
     db.execute("CREATE TABLE IF NOT EXISTS jobs (update_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, mode TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', error TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS format_choices (request_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, requester INTEGER NOT NULL, url TEXT NOT NULL, selected TEXT)")
     db.commit()
@@ -591,7 +613,11 @@ def process_job(ctx, job):
         return
     _log(f"job {uid} mode={mode} started")
     try:
-        failure = dispatch_job(ctx, uid, chat, mode, url)
+        binding = _delivery_job.set((ctx.db, uid))
+        try:
+            failure = dispatch_job(ctx, uid, chat, mode, url)
+        finally:
+            _delivery_job.reset(binding)
         ctx.db.execute(
             "UPDATE jobs SET state=?,error=? WHERE update_id=?",
             ("failed" if failure else "done", failure, uid),
