@@ -43,7 +43,7 @@ def parse(text):
         except ValueError:
             return None
         mode = ("/choose" if host in YOUTUBE_HOSTS
-                else "/ig_caption" if host in INSTAGRAM_HOSTS
+                else "/ig_choose" if host in INSTAGRAM_HOSTS
                 else "/x_post" if host in X_HOSTS
                 else "/li_post" if host in LINKEDIN_HOSTS else "/audio")
         parts = [mode, parts[0]]
@@ -77,7 +77,7 @@ def parse(text):
                     r"/stories/[A-Za-z0-9._]+/[0-9]+/?", u.path
                 ))
                 if is_story:
-                    if mode == "ig_caption" or mode == "ig_story":
+                    if mode in {"ig_choose", "ig_caption", "ig_story"}:
                         return "ig_story", parts[1]
                     return None
             if mode in {"ig_choose", "ig_caption", "ig_txt", "ig_srt", "ig_story"}:
@@ -353,10 +353,10 @@ X_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".mp4"}
 INSTAGRAM_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm"}
 
 HELP_TEXT = (
-    "Paste a public Instagram, X/Twitter or LinkedIn post URL for native photo/video followed by "
-    "authored text in a separate message (no TXT attachment). For speech use /igtxt URL or /igsrt URL; "
-    "optional menu: /ig_choose URL. YouTube: choose transcript, subtitles, audio or video. Instagram Stories often have overlay "
-    "text requiring OCR and login. Use /status to see your recent requests."
+    "YouTube: send a link to choose text, subtitles, audio or video.\n"
+    "Instagram: send a public post or Reel to choose media and caption, spoken text, or spoken subtitles.\n"
+    "X and LinkedIn: send a public post for its media and written text.\n"
+    "Use /status to see your recent requests."
 )
 INVALID_TEXT = (
     "Unsupported link. Send an Instagram post/Reel, X/Twitter status, LinkedIn public post or YouTube link."
@@ -478,7 +478,7 @@ def _handle_x_post(ctx, uid, chat, url):
 
 
 def _handle_ig_caption(ctx, uid, chat, url):
-    """A bare Instagram link yields two separate Telegram deliveries: native media, then caption text.
+    """Deliver the selected Instagram media and caption as separate messages.
 
     The intermediate TXT stays on Ops; it is never uploaded.
     """
@@ -620,12 +620,19 @@ def typing_indicator(token, chat, *, enabled):
     stop = threading.Event()
 
     def refresh():
+        reported = False
         while not stop.is_set():
+            started = time.monotonic()
             try:
                 api(token, "sendChatAction", {"chat_id": chat, "action": "typing"}, timeout=3)
-            except (OSError, ValueError, RuntimeError):
-                pass
-            stop.wait(4)
+                if not reported:
+                    _log("Telegram accepted typing activity")
+                    reported = True
+            except (OSError, ValueError, RuntimeError) as exc:
+                if not reported:
+                    _log(f"Telegram typing activity failed ({type(exc).__name__})")
+                    reported = True
+            stop.wait(max(0, 4 - (time.monotonic() - started)))
 
     thread = threading.Thread(target=refresh, name="telegram-typing", daemon=True)
     thread.start()
