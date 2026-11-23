@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
 import traceback
 import uuid
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ HOSTS = YOUTUBE_HOSTS | INSTAGRAM_HOSTS | X_HOSTS | LINKEDIN_HOSTS | {"vimeo.com
 
 def parse(text):
     parts = text.strip().split(maxsplit=1)
+    if parts and parts[0].split("@")[0] == "/status":
+        return "status", ""
     if parts and parts[0].split("@")[0] in ("/help", "/start"):
         return "help", ""
     if len(parts) == 1 and parts[0].startswith('https://'):
@@ -107,15 +110,18 @@ def send(token, chat, text, *, keyboard=None):
 def format_keyboard(request_id, platform="youtube"):
     if platform == "instagram":
         return {"inline_keyboard": [
-            [{"text": "Caption - Post description", "callback_data": f"fmt:ig_caption:{request_id}"}],
+            [{"text": "Post media and caption", "callback_data": f"fmt:ig_caption:{request_id}"}],
             [
                 {"text": "Speech TXT", "callback_data": f"fmt:ig_txt:{request_id}"},
                 {"text": "Speech SRT", "callback_data": f"fmt:ig_srt:{request_id}"},
             ],
         ]}
     return {"inline_keyboard": [[
-        {"text": "TXT - Plain text", "callback_data": f"fmt:txt:{request_id}"},
-        {"text": "SRT - Timed subtitles", "callback_data": f"fmt:srt:{request_id}"},
+        {"text": "Transcript (TXT)", "callback_data": f"fmt:txt:{request_id}"},
+        {"text": "Timed subtitles (SRT)", "callback_data": f"fmt:srt:{request_id}"},
+    ], [
+        {"text": "Audio file", "callback_data": f"fmt:audio:{request_id}"},
+        {"text": "Video file", "callback_data": f"fmt:video:{request_id}"},
     ]]}
 
 def send_caption_text(token, chat, caption):
@@ -244,7 +250,7 @@ def ingest_callback(db, item):
     chat = (callback.get("message") or {}).get("chat") or {}
     chat_id = chat.get("id")
     sender = (callback.get("from") or {}).get("id")
-    match = re.fullmatch(r"fmt:(txt|srt|ig_caption|ig_txt|ig_srt):([0-9]+)", callback.get("data") or "")
+    match = re.fullmatch(r"fmt:(txt|srt|audio|video|ig_caption|ig_txt|ig_srt):([0-9]+)", callback.get("data") or "")
     message = "Invalid or expired format selection."
     selected = None
     if match and chat_id is not None and sender is not None:
@@ -255,7 +261,7 @@ def ingest_callback(db, item):
         ).fetchone()
         choice_host = urlsplit(choice[2]).hostname if choice else None
         matching_platform = (
-            (fmt in {"txt", "srt"} and choice_host in YOUTUBE_HOSTS)
+            (fmt in {"txt", "srt", "audio", "video"} and choice_host in YOUTUBE_HOSTS)
             or (fmt in {"ig_caption", "ig_txt", "ig_srt"} and choice_host in INSTAGRAM_HOSTS)
         )
         if choice and choice[0] == chat_id and choice[1] == sender and matching_platform:
@@ -323,8 +329,8 @@ INSTAGRAM_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm"}
 HELP_TEXT = (
     "Paste a public Instagram, X/Twitter or LinkedIn post URL for native photo/video followed by "
     "authored text in a separate message (no TXT attachment). For speech use /igtxt URL or /igsrt URL; "
-    "optional menu: /ig_choose URL. YouTube: TXT or SRT choice. Instagram Stories often have overlay "
-    "text requiring OCR and login."
+    "optional menu: /ig_choose URL. YouTube: choose transcript, subtitles, audio or video. Instagram Stories often have overlay "
+    "text requiring OCR and login. Use /status to see your recent requests."
 )
 INVALID_TEXT = (
     "Unsupported link. Send an Instagram post/Reel, X/Twitter status, LinkedIn public post or YouTube link."
@@ -384,13 +390,12 @@ def _media_files(folder, extensions):
 
 
 def _warnings(proc):
-    """Collect 'Warning: ...' lines a ytdlp_tool sub-command printed on stdout."""
-    return [line[9:].strip() for line in proc.stdout.splitlines() if line.startswith("Warning: ")]
+    return json.loads(proc.stdout)["warnings"]
 
 
 def _handle_li_post(ctx, uid, chat, url):
     folder = _job_folder(ctx, uid)
-    proc = _run_cli([ctx.python, "-m", "ytdlp_tool", "li-post", url, "--output-dir", str(folder)], 240)
+    proc = _run_cli([ctx.python, "-m", "ytdlp_tool", "li-post", "--json", url, "--output-dir", str(folder)], 240)
     if proc.returncode:
         raise RuntimeError("LinkedIn post unavailable: " + (proc.stderr or "retrieval failed")[-240:])
     text_files = list(folder.glob("linkedin-*.txt"))
@@ -419,18 +424,20 @@ def _handle_li_post(ctx, uid, chat, url):
 
 def _handle_x_post(ctx, uid, chat, url):
     folder = _job_folder(ctx, uid)
-    proc = _run_cli([ctx.python, "-m", "ytdlp_tool", "x-post", url, "--output-dir", str(folder)], 180)
+    proc = _run_cli([ctx.python, "-m", "ytdlp_tool", "x-post", "--json", url, "--output-dir", str(folder)], 180)
     if proc.returncode:
         raise RuntimeError("X post unavailable: " + (proc.stderr or "retrieval failed")[-250:])
     text_files = list(folder.glob("tweet-*.txt"))
     if len(text_files) != 1:
         raise RuntimeError("X post text result missing")
     media_paths = _media_files(folder, X_MEDIA_EXTS)
+    failure = None
     if media_paths:
         try:
             send_native_media(ctx.token, chat, media_paths)
         except Exception as exc:
-            send(ctx.token, chat, "X media could not be delivered: " + str(exc)[-180:])
+            failure = f"X media delivery failed ({type(exc).__name__})"
+            send(ctx.token, chat, "X media could not be delivered.")
     warnings = _warnings(proc)
     if warnings:
         send(ctx.token, chat, "Some X media unavailable: " + "; ".join(warnings)[-300:])
@@ -441,7 +448,7 @@ def _handle_x_post(ctx, uid, chat, url):
         send(ctx.token, chat, "This X post has no authored text.")
     else:
         raise RuntimeError("X post contains neither accessible text nor media")
-    return None
+    return failure
 
 
 def _handle_ig_caption(ctx, uid, chat, url):
@@ -470,7 +477,7 @@ def _handle_ig_caption(ctx, uid, chat, url):
         send(ctx.token, chat, "Instagram media unavailable: " + media_error)
     if written:
         send_caption_text(ctx.token, chat, written)
-        return None
+        return media_error
     detail = (caption_proc.stderr or "no written caption available")[-220:]
     send(ctx.token, chat, "Instagram written caption unavailable: " + detail)
     if media_error is not None:
@@ -485,10 +492,10 @@ def _handle_choose(ctx, uid, chat, mode):
     if not choice:
         raise RuntimeError("Format selection requires an identified sender")
     if mode == "ig_choose":
-        send(ctx.token, chat, "Instagram: choose post caption or spoken transcript format:",
+        send(ctx.token, chat, "What would you like from this Instagram post?",
              keyboard=format_keyboard(uid, "instagram"))
     else:
-        send(ctx.token, chat, "Choose original-language transcript format:", keyboard=format_keyboard(uid))
+        send(ctx.token, chat, "What would you like from this YouTube video?", keyboard=format_keyboard(uid))
     return None
 
 
@@ -505,10 +512,14 @@ def _handle_download(ctx, uid, chat, mode, url):
         cmd += ["--model", "large-v3", "--model-dir", ctx.model_dir]
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
         cmd += ["--format", "srt" if mode.endswith("srt") else "txt"]
+    structured = command_mode in {"transcript", "ig-speech"}
+    if structured:
+        cmd.append("--json")
     proc = _run_cli(cmd, 3600)
     if proc.returncode:
         raise RuntimeError((proc.stderr or "processing failed")[-300:])
-    names = [p for p in folder.rglob("*") if p.is_file()]
+    result = json.loads(proc.stdout) if structured else {}
+    names = [Path(p) for p in result["files"]] if structured else [p for p in folder.rglob("*") if p.is_file()]
     if command_mode in ("transcribe", "transcript", "ig-speech"):
         names = [p for p in names if p.suffix in (".srt", ".txt")]
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
@@ -518,14 +529,21 @@ def _handle_download(ctx, uid, chat, mode, url):
         raise RuntimeError("No output files produced")
     for path in names[:4]:
         upload(ctx.token, chat, path)
-    source = next((line[8:].strip() for line in proc.stdout.splitlines() if line.startswith("Source: ")), None)
+    source = result.get("source")
     send(ctx.token, chat, "Completed job " + str(uid) + (("; source=" + source) if source else ""))
     return None
 
 
 def dispatch_job(ctx, uid, chat, mode, url):
     """Run one job. Returns a failure description for a partially failed job, else None."""
-    if mode == "help":
+    if mode == "status":
+        rows = ctx.db.execute(
+            "SELECT update_id,mode,state FROM jobs WHERE chat=? AND mode != 'status' ORDER BY update_id DESC LIMIT 5",
+            (chat,),
+        ).fetchall()
+        send(ctx.token, chat, "\n".join(f"#{uid} · {kind} · {state}" for uid, kind, state in rows)
+             or "No requests yet. Send a link to get started.")
+    elif mode == "help":
         send(ctx.token, chat, HELP_TEXT)
     elif mode == "invalid":
         send(ctx.token, chat, INVALID_TEXT)
@@ -567,6 +585,10 @@ def failure_notice(mode, exc):
 
 def process_job(ctx, job):
     uid, chat, mode, url = job
+    claimed = ctx.db.execute("UPDATE jobs SET state='running' WHERE update_id=? AND state='pending'", (uid,))
+    ctx.db.commit()
+    if not claimed.rowcount:
+        return
     _log(f"job {uid} mode={mode} started")
     try:
         failure = dispatch_job(ctx, uid, chat, mode, url)
@@ -577,6 +599,7 @@ def process_job(ctx, job):
         _log(f"job {uid} mode={mode} {'failed: ' + failure if failure else 'done'}")
     except Exception as exc:
         ctx.db.execute("UPDATE jobs SET state='failed',error=? WHERE update_id=?", (str(exc)[:300], uid))
+        ctx.db.commit()
         _log(f"job {uid} mode={mode} failed: {str(exc)[:300]}")
         try:
             send(ctx.token, chat, failure_notice(mode, exc))
@@ -603,6 +626,14 @@ def _ingest_updates(token, db, allowed, updates):
                     })
                 except Exception as exc:
                     _log(f"answerCallbackQuery failed ({type(exc).__name__})")
+                if response and response.startswith("Format ") and response.endswith(" selected.") and payload.get("message_id"):
+                    try:
+                        api(token, "editMessageReplyMarkup", {
+                            "chat_id": chat_id, "message_id": payload["message_id"],
+                            "reply_markup": json.dumps({"inline_keyboard": []}),
+                        })
+                    except Exception as exc:
+                        _log(f"Could not clear selection buttons ({type(exc).__name__})")
         else:
             # Record rejected IDs so the polling offset advances without allowing work.
             db.execute("INSERT OR IGNORE INTO jobs(update_id,chat,mode,url,state) VALUES (?,?,?,?,?)",
@@ -621,6 +652,31 @@ def load_allowlist():
             "Set YTDL_ALLOW_PUBLIC_BOT=1 to confirm that this is intended."
         )
     return allowed
+
+
+INTERACTIVE_MODES = ("status", "help", "invalid", "ig_story", "choose", "ig_choose")
+
+
+def next_job(db, *, interactive=None):
+    query = "SELECT update_id,chat,mode,url FROM jobs WHERE state='pending'"
+    params = ()
+    if interactive is not None:
+        operator = "IN" if interactive else "NOT IN"
+        params = INTERACTIVE_MODES
+        query += f" AND mode {operator} ({','.join('?' for _ in params)})"
+    return db.execute(query + " ORDER BY update_id LIMIT 1", params).fetchone()
+
+
+def media_worker(token, args, root, wake):
+    with sqlite3.connect(root / "jobs.sqlite") as db:
+        ctx = JobContext(token=token, db=db, root=root, python=args.python, model_dir=args.model_dir)
+        while True:
+            wake.clear()
+            job = next_job(db, interactive=False)
+            if job:
+                process_job(ctx, job)
+            else:
+                wake.wait()
 
 
 def main():
@@ -643,11 +699,18 @@ def main():
     _log("bot starting")
     with sqlite3.connect(root / "jobs.sqlite") as db:
         setup(db)
+        if not args.once:
+            db.execute("UPDATE jobs SET state='interrupted', error='Service restarted during delivery' WHERE state='running'")
+            db.commit()
         ctx = JobContext(token=token, db=db, root=root, python=args.python, model_dir=args.model_dir)
+        wake = threading.Event()
+        if not args.once:
+            worker = threading.Thread(target=media_worker, args=(token, args, root, wake), daemon=True)
+            worker.start()
         while True:
-            job = db.execute(
-                "SELECT update_id,chat,mode,url FROM jobs WHERE state='pending' ORDER BY update_id LIMIT 1"
-            ).fetchone()
+            if not args.once and not worker.is_alive():
+                raise RuntimeError("Telegram media worker stopped")
+            job = next_job(db, interactive=None if args.once else True)
             if job:
                 process_job(ctx, job)
             else:
@@ -670,6 +733,7 @@ def main():
                     time.sleep(min(60, 2 ** min(poll_failures, 6)))
                     continue
                 _ingest_updates(token, db, allowed, updates)
+                wake.set()
             if args.once:
                 break
 

@@ -83,6 +83,7 @@ class Host:
         self.secret = secrets.token_hex(32)
         self._write_lock = threading.Lock()
         self._next_id = 0
+        self._start_lock = threading.Lock()
         self._id_lock = threading.Lock()
         self._pending: dict[int, queue.Queue] = {}
         self._server: socketserver.ThreadingTCPServer | None = None
@@ -153,11 +154,12 @@ class Host:
         if not isinstance(token, str) or not token:
             return {"ok": False, "error": "Not signed in to Digital Concert Hall in this browser (no access token found)."}
         try:
-            status = dch_jobs.start_job(
-                str(tab_url or url), token, mode=mode, item=item,
-                format_selector=str(request.get("format_selector") or dch.DEFAULT_FORMAT),
-                worker_command=self.worker_command, root=self.root,
-            )
+            with self._start_lock:
+                status = dch_jobs.start_job(
+                    str(tab_url or url), token, mode=mode, item=item,
+                    format_selector=str(request.get("format_selector") or dch.DEFAULT_FORMAT),
+                    worker_command=self.worker_command, root=self.root,
+                )
         except (ValueError, dch.DchError) as exc:
             return {"ok": False, "error": dch._scrub(str(exc), token)[:300]}
         finally:

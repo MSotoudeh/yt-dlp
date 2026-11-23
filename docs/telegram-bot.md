@@ -11,9 +11,11 @@ $env:YTDL_ALLOWED_CHAT_IDS = '<YOUR_PRIVATE_TELEGRAM_CHAT_ID>'
 & .\output\chatgpt\asr-venv\Scripts\python.exe -m ytdlp_tool.telegram_bot --python .\output\chatgpt\asr-venv\Scripts\python.exe --model-dir .\output\chatgpt\asr-models
 ```
 
+Use `/status` for the latest five requests in this chat. Menus and button presses are handled while one background worker processes media. A successful selection dismisses the buttons. After a service restart, an interrupted request can be submitted again.
+
 ## YouTube transcript-first behavior
 
-- A plain YouTube URL (including a link embedded in a message) creates a two-button inline choice: **TXT - Plain text** or **SRT - Timed subtitles**. Nothing is downloaded until a button is selected. Telegram callback queries are stored and deduplicated in SQLite; only the original requesting Telegram user in that chat can select a format.
+- A plain YouTube URL (including a link embedded in a message) creates a menu with **Transcript (TXT)**, **Timed subtitles (SRT)**, **Audio file** and **Video file**. Nothing is downloaded until a button is selected. Telegram callback queries are stored and deduplicated in SQLite; only the original requesting Telegram user in that chat can select a format.
 - Direct commands `/txt URL` or `/srt URL` skip the buttons. `/transcript URL` keeps its previous default behavior (native TXT and ASR fallback TXT+SRT).
 - Prefer manual captions **in the video's spoken language**, then automatic captions **in that same original language** (e.g. `de-orig` for German). Never auto-select YouTube's translated Persian, English or other tracks when the speech is in another language. Save original-language TXT and report `source=youtube_manual` or `source=youtube_automatic`.
 - If original-language captions cannot be identified confidently, are absent, or are empty, download the original audio and run local multilingual Whisper ASR; return original-language TXT/SRT with `source=asr`. Downstream LLM translation to Persian is optional and performed only when requested.

@@ -177,3 +177,10 @@ The plugin is intentionally a thin invocation layer: the implementation remains 
 Useful future additions include authenticated/cookie workflows, batch jobs, richer playlist policies, SponsorBlock/chapter actions, archive management, and machine-oriented task manifests.
 
 Browser cookies are not read automatically; authenticated workflows should require explicit authorization.
+
+## Local workflows
+
+- `ytdlp-tool doctor --model-dir output/chatgpt/asr-models` reports executable paths, free disk space, model file presence and whether the DCH host responds to a ping.
+- `ytdlp-tool batch URL1 URL2 --output-dir library` downloads videos and playlists. Repeating the command with the same directory skips IDs in its download archive. The archive records successful downloads even if you later delete their files.
+- `ytdlp-tool search "عبارت" --directory library` prints the subtitle path, time range and text for each matching SRT cue.
+- Add `--json` to `transcript`, `ig-speech`, `li-post` or `x-post` for file paths, language, source and warnings.

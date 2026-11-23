@@ -58,7 +58,7 @@ Logs never contain the bot token or message bodies. Job errors are limited to th
 | Bot silent, task state `Ready` | `Get-ScheduledTaskInfo` (last result), then `bot.log` tail. Start the task. |
 | `launcher failed: ... file missing` in `bot.log` | Recreate `telegram-token` / `allowed-chat-ids` under `C:\ProgramData\ytdlp-bot`. |
 | `getUpdates failed ... retrying` repeating | Network or Telegram outage; it recovers by itself and logs `recovered`. |
-| Job stuck `pending` in `jobs.sqlite` | The bot processes jobs one at a time; a long ASR job (up to 1 h timeout) blocks the queue. |
+| Job stuck `pending` in `jobs.sqlite` | One media worker handles downloads and ASR in order. Menus and /status run independently. After a restart, check interrupted deliveries before resubmitting. |
 | `YTDL_ALLOWED_CHAT_IDS='*' would let anyone ...` | A wildcard allowlist now needs `YTDL_ALLOW_PUBLIC_BOT=1`. Prefer real chat IDs. |
 
 ### Security notes
