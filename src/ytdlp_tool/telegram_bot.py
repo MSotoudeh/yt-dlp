@@ -29,7 +29,8 @@ X_HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com",
            "www.twitter.com", "mobile.twitter.com"}
 LINKEDIN_HOSTS = {"linkedin.com", "www.linkedin.com", "it.linkedin.com",
                   "de.linkedin.com", "fr.linkedin.com", "uk.linkedin.com"}
-HOSTS = YOUTUBE_HOSTS | INSTAGRAM_HOSTS | X_HOSTS | LINKEDIN_HOSTS | {"vimeo.com", "www.vimeo.com"}
+LINKEDIN_SHORT_HOSTS = {"lnkd.in", "www.lnkd.in"}
+HOSTS = YOUTUBE_HOSTS | INSTAGRAM_HOSTS | X_HOSTS | LINKEDIN_HOSTS | LINKEDIN_SHORT_HOSTS | {"vimeo.com", "www.vimeo.com"}
 
 def parse(text):
     parts = text.strip().split(maxsplit=1)
@@ -45,7 +46,7 @@ def parse(text):
         mode = ("/choose" if host in YOUTUBE_HOSTS
                 else "/ig_caption" if host in INSTAGRAM_HOSTS
                 else "/x_post" if host in X_HOSTS
-                else "/li_post" if host in LINKEDIN_HOSTS else "/audio")
+                else "/li_post" if host in LINKEDIN_HOSTS | LINKEDIN_SHORT_HOSTS else "/audio")
         parts = [mode, parts[0]]
     if len(parts) != 2:
         return None
@@ -57,11 +58,15 @@ def parse(text):
             if mode in {"choose", "txt", "srt", "transcript", "subs"} and u.hostname not in YOUTUBE_HOSTS:
                 return None
             if mode == "li_post":
-                if u.hostname not in LINKEDIN_HOSTS:
+                if u.hostname not in LINKEDIN_HOSTS | LINKEDIN_SHORT_HOSTS:
                     return None
                 from .linkedin import validate_post_url
                 try:
-                    validate_post_url(parts[1])
+                    if u.hostname in LINKEDIN_SHORT_HOSTS:
+                        if u.fragment or not re.fullmatch(r"/(?:p/)?[A-Za-z0-9_-]{1,100}/?", u.path):
+                            return None
+                    else:
+                        validate_post_url(parts[1])
                 except ValueError:
                     return None
             if mode == "x_post":
@@ -335,7 +340,7 @@ def ingest(db, item):
     raw = msg.get("text") or msg.get("caption") or ""
     parsed = parse(raw)
     if parsed is None:
-        candidate = re.search(r'https://(?:(?:www|mobile|[a-z]{2,3})\.)?(?:youtu\.be|youtube\.com|vimeo\.com|instagram\.com|x\.com|twitter\.com|linkedin\.com)/[^\s<>]+', raw, re.I)
+        candidate = re.search(r'https://(?:(?:www|mobile|[a-z]{2,3})\.)?(?:youtu\.be|youtube\.com|vimeo\.com|instagram\.com|x\.com|twitter\.com|linkedin\.com|lnkd\.in)/[^\s<>]+', raw, re.I)
         if candidate:
             parsed = parse(candidate.group(0))
     parsed = parsed or ("invalid", "")

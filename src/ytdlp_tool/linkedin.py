@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import json
 import re
 
@@ -166,8 +166,51 @@ def parse_embed(source: str, post_id: str) -> LinkedInPost:
     return p.result(post_id)
 
 
+def resolve_post_url(url: str) -> str:
+    """Resolve a LinkedIn short link without following redirects to arbitrary hosts."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in {"lnkd.in", "www.lnkd.in"}:
+        validate_post_url(url)
+        return url
+    if (parsed.scheme != "https" or parsed.port not in (None, 443) or parsed.username
+            or parsed.password or parsed.fragment
+            or not re.fullmatch(r"/(?:p/)?[A-Za-z0-9_-]{1,100}/?", parsed.path)):
+        raise ValueError("Invalid LinkedIn short link")
+    try:
+        with requests.get(url, headers=_HEADERS, timeout=(8, 12), allow_redirects=False, stream=True) as response:
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                raise LinkedInError(f"LinkedIn short link did not redirect (HTTP {response.status_code})")
+            destination = urljoin(url, response.headers.get("Location", ""))
+    except requests.RequestException as exc:
+        raise LinkedInError("Could not resolve LinkedIn short link") from exc
+    validate_post_url(destination)
+    return destination
+
+
 def fetch_post(url: str) -> LinkedInPost:
-    post_id = validate_post_url(url)
+    resolved = resolve_post_url(url)
+    post_id = validate_post_url(resolved)
+    if re.search(r"(?:-share-|urn:li:share:)", urlsplit(resolved).path, re.I):
+        try:
+            with requests.get(resolved, headers=_HEADERS, timeout=(8, 25),
+                              allow_redirects=False, stream=True) as response:
+                if response.status_code != 200:
+                    raise LinkedInError(f"Public LinkedIn post returned HTTP {response.status_code}")
+                page = bytearray()
+                for chunk in response.iter_content(chunk_size=_CHUNK):
+                    page.extend(chunk)
+                    if len(page) > 3 * 1024 * 1024:
+                        raise LinkedInError("LinkedIn post page too large")
+        except requests.RequestException as exc:
+            raise LinkedInError("Public LinkedIn post could not be fetched") from exc
+        html = page.decode("utf-8", errors="replace")
+        match = re.search(
+            r'data-activity-urn="urn:li:activity:([0-9]{13,22})"[^>]*'
+            r'data-attributed-urn="urn:li:share:([0-9]{13,22})"', html,
+        )
+        if not match or match.group(2) != post_id:
+            raise LinkedInError("Could not identify the activity for this LinkedIn share")
+        post_id = match.group(1)
     resource = f"https://www.linkedin.com/embed/feed/update/urn:li:activity:{post_id}"
     try:
         result = requests.get(
