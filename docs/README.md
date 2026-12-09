@@ -8,5 +8,6 @@
 | [operations.md](operations.md) | running the bot as a Windows scheduled task: logs, recovery, development checks |
 | [digital-concert-hall.md](digital-concert-hall.md) ([Persian](digital-concert-hall.fa.md)) | Digital Concert Hall downloads, Brave bridge, MCP server, security model |
 | [asr-benchmarks.md](asr-benchmarks.md) | summary of the Persian speech-recognition experiments |
+| [local-media-roadmap.fa.md](local-media-roadmap.fa.md) | consolidated local-only media, ASR, source-timed translation and AniSubx roadmap (Persian) |
 | [HISTORY.md](HISTORY.md) | how the project got here, unmerged work, known gaps |
 | [archive/](archive/README.md) | superseded plans and dated benchmark logs |

@@ -20,3 +20,7 @@
 در تکمیل گردش کار، پیام منو پس از انتخاب، نوع خروجی و شناسهٔ کار را نشان می‌دهد. فرمان /status فقط کارهای رسانه‌ای را نمایش می‌دهد. شاخهٔ دانلود عمومی بات مسیر فایل‌ها را از JSON می‌گیرد. هر اجرای DCH یک پوشهٔ اختصاصی دارد و پاک‌سازی و ثبت وضعیت نهایی فقط برای همان اجرا انجام می‌شود.
 
 بات حین پردازش لینک، نشانگر typing تلگرام را تازه می‌کند. فرمان‌های /start و /help دکمه‌های راهنما و وضعیت را در صفحه‌کلید چت نمایش می‌دهند. تحویل پیش‌فرض اینستاگرام رسانه و کپشن است. برای ویدئو، دکمهٔ گزینه‌های گفتار بعد از تحویل، متن یا زیرنویس همان لینک را در دسترس می‌گذارد.
+
+## Consolidated roadmap (2026-12-09)
+
+See [local-media-roadmap.fa.md](docs/local-media-roadmap.fa.md) for completed work, remaining acceptance gates, ASR evidence, local-only translation, exact source-cue timing and the AniSubx integration plan. This supersedes older priority ordering where inconsistent; the historical notes above are retained.
