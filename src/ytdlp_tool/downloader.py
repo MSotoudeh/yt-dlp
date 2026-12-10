@@ -39,6 +39,7 @@ class DownloadResult:
 
 def _inspect_options() -> dict:
     return {
+        "js_runtimes": {"deno": {}, "node": {}},
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,

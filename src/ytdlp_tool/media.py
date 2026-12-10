@@ -72,6 +72,7 @@ def validate_media_url(url: str) -> None:
 
 def _base_options(*, noplaylist: bool = True) -> dict:
     return {
+        "js_runtimes": {"deno": {}, "node": {}},
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,

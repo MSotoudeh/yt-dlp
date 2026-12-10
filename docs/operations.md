@@ -94,3 +94,5 @@ git push
 ## Delivery records
 
 SQLite table `deliveries` stores the job ID, Telegram message ID and method for each acknowledged message, document or album item. A process interruption between Telegram accepting a message and the local commit leaves its delivery uncertain. Check the chat before repeating an interrupted job.
+
+On 2026-12-10, the bot's ASR environment was updated to yt-dlp 2026.12.6 and yt-dlp-ejs 0.9.0. YouTube extraction enables Node and Deno when available. Node 25.5.0 resolved the JavaScript challenge for the affected Shorts URL. The previous yt-dlp version was 2026.10.26 and can be restored with pip if necessary.
