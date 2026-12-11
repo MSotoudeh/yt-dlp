@@ -802,6 +802,8 @@ def failure_notice(mode, exc):
             return "No recognizable spoken audio in this Instagram video."
         if "timed out" in detail:
             return "Instagram retrieval or speech recognition timed out."
+    if mode == "li_post" and any(f"linkedin group post returned http {code}" in detail for code in (401, 403, 404)):
+        return "This LinkedIn group post is not publicly accessible. Sign-in or group membership may be required; the bot cannot download it anonymously."
     if "403" in detail or "forbidden" in detail:
         return "The source rejected the download (HTTP 403)."
     if mode == "subtitle_clip" and any(term in detail for term in ("matching cue", "subtitle job", "no timed srt")):
@@ -969,6 +971,40 @@ def media_worker(token, args, root, wake):
                 wake.wait()
 
 
+@contextmanager
+def polling_lock(root):
+    """Keep one polling process per state directory; OS releases lock on exit."""
+    with (root / "polling.lock").open("a+b") as lock:
+        lock.seek(0, os.SEEK_END)
+        if not lock.tell():
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            def acquire():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            def acquire():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        try:
+            acquire()
+        except OSError as exc:
+            raise RuntimeError("Telegram bot already running for this state directory") from exc
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            release()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Private Telegram front-end for ytdlp-tool")
     ap.add_argument("--python", default=sys.executable)
@@ -985,6 +1021,11 @@ def main():
     allowed = load_allowlist()
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
+    with polling_lock(root):
+        _poll(args, token, allowed, root)
+
+
+def _poll(args, token, allowed, root):
     poll_failures = 0
     _log("bot starting")
     with sqlite3.connect(root / "jobs.sqlite") as db:

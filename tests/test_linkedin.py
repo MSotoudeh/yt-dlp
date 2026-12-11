@@ -146,7 +146,7 @@ def test_bot_linkedin_native_media_then_text_with_no_txt_attachment(monkeypatch,
         work.mkdir(parents=True,exist_ok=True)
         (work/"linkedin-7523661142766915584.txt").write_text("LinkedIn authored text ✨",encoding="utf-8")
         (work/"01.jpg").write_bytes(b"\xff\xd8\xff")
-        return subprocess.CompletedProcess(cmd,0,stdout="Media: 01.jpg\nText: linkedin.txt\n",stderr="")
+        return subprocess.CompletedProcess(cmd,0,stdout=json.dumps({"warnings": []}),stderr="")
     monkeypatch.setattr(bot.subprocess,"run",fake_proc)
     monkeypatch.setattr(bot,"send_native_media",lambda token,chat,paths:events.append(("media",len(paths))))
     monkeypatch.setattr(bot,"send_caption_text",lambda token,chat,text:events.append(("text",text)))
@@ -219,7 +219,7 @@ def test_linkedin_media_upload_failure_marks_job_failed_but_still_sends_text(mon
         folder.mkdir(parents=True,exist_ok=True)
         (folder/"linkedin-7523661142766915584.txt").write_text("Author commentary survives",encoding="utf-8")
         (folder/"01.jpg").write_bytes(b"\xff\xd8\xff")
-        return subprocess.CompletedProcess(cmd,0,stdout="",stderr="")
+        return subprocess.CompletedProcess(cmd,0,stdout=json.dumps({"warnings": []}),stderr="")
     monkeypatch.setattr(bot.subprocess,"run",fake_cli)
     monkeypatch.setattr(bot,"send_native_media",lambda *args:(_ for _ in ()).throw(RuntimeError("Telegram sendMediaGroup 429")))
     monkeypatch.setattr(bot,"send_caption_text",lambda token,chat,text:events.append(("text",text)))
@@ -233,3 +233,35 @@ def test_linkedin_media_upload_failure_marks_job_failed_but_still_sends_text(mon
     assert state=="failed", (state,error)
     assert error and "Telegram sendMediaGroup 429" in error
     assert any(kind=="text" and text=="Author commentary survives" for kind,text in events)
+
+
+def test_group_post_uses_exact_public_embed_and_reports_unavailable(monkeypatch):
+    from ytdlp_tool import linkedin as li
+    group = "https://www.linkedin.com/feed/update/urn:li:groupPost:25827-7536233312051433472/"
+    embed = "https://www.linkedin.com/embed/feed/update/urn:li:groupPost:25827-7536233312051433472"
+    calls = []
+    class Response:
+        status_code = 404
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["allow_redirects"] is False
+        return Response()
+    monkeypatch.setattr(li.requests, "get", get)
+    assert li.validate_post_url(group) == "7536233312051433472"
+    with pytest.raises(li.LinkedInError, match="group post.*404"):
+        li.fetch_post(group)
+    assert calls == [embed]
+    assert "group post" in bot.failure_notice("li_post", RuntimeError("LinkedIn group post returned HTTP 404"))
+
+def test_group_post_embed_requires_matching_group_identity(monkeypatch):
+    from ytdlp_tool import linkedin as li
+    group = "https://www.linkedin.com/feed/update/urn:li:groupPost:25827-7536233312051433472/"
+    class Response:
+        status_code = 200
+        text = '<article data-activity-urn="urn:li:groupPost:25827-7536233312051433472"><p data-test-id="main-feed-activity-embed-card__commentary">Actual text</p></article>'
+        content = text.encode()
+    monkeypatch.setattr(li.requests, "get", lambda *a, **kw: Response())
+    assert li.fetch_post(group).text == "Actual text"
+    Response.text = Response.text.replace("25827-", "25828-")
+    with pytest.raises(li.LinkedInError, match="mismatch|unavailable"):
+        li.fetch_post(group)

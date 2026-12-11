@@ -513,3 +513,13 @@ def test_log_file_failure_never_stops_the_bot(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bot, "_LOG_FILE", str(tmp_path / "missing-dir" / "bot.log"))
     bot._log("still fine")  # must not raise
+
+
+def test_polling_lock_rejects_duplicate_and_releases_on_exit(tmp_path):
+    from ytdlp_tool import telegram_bot as bot
+    with bot.polling_lock(tmp_path):
+        with pytest.raises(RuntimeError, match="already running"):
+            with bot.polling_lock(tmp_path):
+                pytest.fail("duplicate acquired polling lock")
+    with bot.polling_lock(tmp_path):
+        pass
