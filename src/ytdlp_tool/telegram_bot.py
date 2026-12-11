@@ -14,11 +14,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 MODES = {"audio", "video", "subs", "transcribe", "transcript", "choose", "txt", "srt",
-         "ig_choose", "ig_caption", "ig_txt", "ig_srt", "ig_story", "x_post", "li_post"}
+         "ig_choose", "ig_caption", "ig_txt", "ig_srt", "ig_story", "x_post", "li_post", "translate"}
 ALIASES = {"igcaption": "ig_caption", "igtxt": "ig_txt",
            "igsrt": "ig_srt", "caption": "ig_caption",
            "tweet": "x_post", "x": "x_post", "xpost": "x_post",
@@ -34,6 +34,12 @@ HOSTS = YOUTUBE_HOSTS | INSTAGRAM_HOSTS | X_HOSTS | LINKEDIN_HOSTS | LINKEDIN_SH
 
 def parse(text):
     parts = text.strip().split(maxsplit=1)
+    if len(parts) == 2 and parts[0].split("@")[0] == "/clip":
+        clip = re.fullmatch(r"([0-9]{1,14})[ \t]+(.{1,200})", parts[1])
+        if clip:
+            return "subtitle_clip", json.dumps([int(clip.group(1)), clip.group(2)])
+    if len(parts) == 2 and parts[0].split("@")[0] == "/cancel" and re.fullmatch(r"[0-9]{1,14}", parts[1]):
+        return "cancel", parts[1]
     if parts and parts[0].split("@")[0] == "/status":
         return "status", ""
     if parts and parts[0].split("@")[0] in ("/help", "/start"):
@@ -55,7 +61,7 @@ def parse(text):
     try:
         u = urlsplit(parts[1])
         if mode in MODES and u.scheme == "https" and u.hostname in HOSTS and u.port in (None, 443) and not u.username and not u.password:
-            if mode in {"choose", "txt", "srt", "transcript", "subs"} and u.hostname not in YOUTUBE_HOSTS:
+            if mode in {"choose", "txt", "srt", "transcript", "subs", "translate"} and u.hostname not in YOUTUBE_HOSTS:
                 return None
             if mode == "li_post":
                 if u.hostname not in LINKEDIN_HOSTS | LINKEDIN_SHORT_HOSTS:
@@ -138,10 +144,10 @@ COMMAND_KEYBOARD = {"keyboard": [[{"text": "/help"}, {"text": "/status"}]],
 
 FORMAT_LABELS = {
     "txt": "Transcript (TXT)", "srt": "Timed subtitles (SRT)",
-    "audio": "Audio file", "video": "Video file",
+    "audio": "Audio file", "video": "Video file", "translate": "Persian subtitles",
     "ig_caption": "Post media and caption", "ig_txt": "Speech (TXT)", "ig_srt": "Speech (SRT)",
 }
-YOUTUBE_OPTIONS = (("txt", "srt"), ("audio", "video"))
+YOUTUBE_OPTIONS = (("txt", "srt"), ("audio", "video"), ("translate",))
 INSTAGRAM_OPTIONS = (("ig_txt", "ig_srt"),)
 SPEECH_OPTIONS_OPENED = "Choose a speech format."
 FORMAT_OPTIONS = {"youtube": YOUTUBE_OPTIONS, "instagram": INSTAGRAM_OPTIONS}
@@ -277,6 +283,8 @@ def setup(db):
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (update_id INTEGER NOT NULL, message_id INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(update_id,message_id))")
     db.execute("CREATE TABLE IF NOT EXISTS jobs (update_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, mode TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', error TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS format_choices (request_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, requester INTEGER NOT NULL, url TEXT NOT NULL, selected TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS job_progress (update_id INTEGER PRIMARY KEY, stage TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS job_actions (original_id INTEGER, action TEXT, update_id INTEGER, PRIMARY KEY(original_id,action))")
     db.commit()
 
 def ingest_callback(db, item):
@@ -286,6 +294,25 @@ def ingest_callback(db, item):
     chat = (callback.get("message") or {}).get("chat") or {}
     chat_id = chat.get("id")
     sender = (callback.get("from") or {}).get("id")
+    action = re.fullmatch(r"job:(retry|small):([0-9]+)", callback.get("data") or "")
+    if action and chat_id is not None:
+        kind, original_id = action.group(1), int(action.group(2))
+        job = db.execute("SELECT mode,url FROM jobs WHERE update_id=? AND chat=? AND state='failed'",
+                         (original_id, chat_id)).fetchone()
+        message = "This action is unavailable."
+        queued = False
+        if job and ((kind == "retry" and job[0] in DOWNLOAD_MODES) or (kind == "small" and job[0] == "video")):
+            saved = db.execute("INSERT OR IGNORE INTO job_actions VALUES(?,?,?)", (original_id, kind, uid))
+            if saved.rowcount:
+                db.execute("INSERT INTO jobs(update_id,chat,mode,url) VALUES(?,?,?,?)",
+                           (uid, chat_id, job[0] if kind == "retry" else "video_small", job[1]))
+                queued = True
+                message = f"Download queued as #{uid}."
+        if not queued:
+            db.execute("INSERT OR IGNORE INTO jobs(update_id,chat,mode,url,state) VALUES(?,?,'ignored','','done')",
+                       (uid, chat_id))
+        db.commit()
+        return message
     match = re.fullmatch(r"fmt:([a-z_]+):([0-9]+)", callback.get("data") or "")
     message = "Invalid or expired format selection."
     selected = None
@@ -343,6 +370,19 @@ def ingest(db, item):
         candidate = re.search(r'https://(?:(?:www|mobile|[a-z]{2,3})\.)?(?:youtu\.be|youtube\.com|vimeo\.com|instagram\.com|x\.com|twitter\.com|linkedin\.com|lnkd\.in)/[^\s<>]+', raw, re.I)
         if candidate:
             parsed = parse(candidate.group(0))
+    if parsed is None:
+        attachment = msg.get("document") or msg.get("voice") or msg.get("audio") or msg.get("video") or {}
+        suffix = Path(attachment.get("file_name", "")).suffix.lower()
+        mime = attachment.get("mime_type", "")
+        if suffix in {".srt", ".vtt"}:
+            reply = msg.get("reply_to_message") or {}
+            video = reply.get("video") or reply.get("document") or {}
+            if video.get("file_id") and (reply.get("video") or video.get("mime_type", "").startswith("video/")):
+                parsed = ("render_files", json.dumps([video["file_id"], attachment["file_id"], suffix]))
+            else:
+                parsed = ("translate_file", json.dumps([attachment["file_id"], suffix]))
+        elif mime.startswith(("audio/", "video/")) or any(msg.get(kind) for kind in ("voice", "audio", "video")):
+            parsed = ("transcribe_file", json.dumps([attachment["file_id"], ".media"]))
     parsed = parsed or ("invalid", "")
     db.execute("INSERT OR IGNORE INTO jobs(update_id,chat,mode,url) VALUES (?,?,?,?)", (uid, chat, *parsed))
     if parsed[0] in {"choose", "ig_choose", "ig_caption"}:
@@ -369,6 +409,9 @@ HELP_TEXT = (
     "YouTube: send a link to choose text, subtitles, audio or video.\n"
     "Instagram: send a public post or Reel for its media and caption. Video results offer optional speech subtitles.\n"
     "X and LinkedIn: send a public post for its media and written text.\n"
+    "Send a subtitle file or use /translate URL for Persian. Reply to a video with an SRT or VTT to attach subtitles.\n"
+    "Send audio or video for transcription. Use /clip JOB_ID phrase to cut a video by subtitle text.\n"
+    "Use /cancel JOB_ID to cancel a queued request.\n"
     "Use /status to see your recent requests."
 )
 INVALID_TEXT = (
@@ -551,14 +594,104 @@ def _handle_choose(ctx, uid, chat, mode):
     return None
 
 
+DOWNLOAD_MODES = {"audio", "video", "video_small", "subs", "transcribe", "transcript", "txt", "srt",
+                  "ig_txt", "ig_srt", "translate", "translate_file", "transcribe_file", "render_files", "subtitle_clip"}
+
+
+def telegram_input(ctx, folder, spec):
+    file_id, suffix = json.loads(spec)
+    result = api(ctx.token, "getFile", {"file_id": file_id})
+    limit = 20 * 1024 * 1024
+    if result.get("file_size", 0) > limit:
+        raise ValueError("Telegram file exceeds the download limit")
+    remote = quote(result["file_path"], safe="/")
+    path = folder / ("input" + suffix)
+    with urlopen(f"https://api.telegram.org/file/bot{ctx.token}/{remote}", timeout=25) as response:
+        payload = response.read(limit + 1)
+    if len(payload) > limit:
+        raise ValueError("Telegram file exceeds the download limit")
+    path.write_bytes(payload)
+    return path
+
+
+def set_stage(ctx, uid, stage):
+    ctx.db.execute("INSERT OR REPLACE INTO job_progress VALUES(?, ?)", (uid, stage))
+    ctx.db.commit()
+
+
 def _handle_download(ctx, uid, chat, mode, url):
     """audio / video / subs / transcribe / transcript / txt / srt / ig_txt / ig_srt."""
     folder = _job_folder(ctx, uid)
+    stage = {
+        "subtitle_clip": "cutting clip", "render_files": "attaching subtitles",
+        "translate": "fetching and translating subtitles", "translate_file": "translating subtitles",
+        "transcribe_file": "transcribing media", "transcribe": "transcribing media",
+        "ig_txt": "transcribing speech", "ig_srt": "transcribing speech",
+    }
+    set_stage(ctx, uid, stage.get(mode, "retrieving media or captions"))
+    previous = ctx.db.execute(
+        "SELECT original_id FROM job_actions WHERE update_id=? AND action='retry'", (uid,)
+    ).fetchone()
+    if previous:
+        prior_folder = _job_folder(ctx, previous[0])
+        manifest = prior_folder / "delivery.json"
+        if manifest.is_file():
+            names = [prior_folder / name for name in json.loads(manifest.read_text(encoding="utf-8"))]
+            if names and all(path.resolve().is_relative_to(prior_folder.resolve()) and path.is_file()
+                             and path.stat().st_size for path in names):
+                deliver_download(ctx, uid, chat, folder, names, artifact_root=prior_folder)
+                return None
     command_mode = {
         "txt": "transcript", "srt": "transcript",
         "ig_txt": "ig-speech", "ig_srt": "ig-speech",
+        "video_small": "video", "transcribe_file": "transcribe",
     }.get(mode, mode)
-    cmd = [ctx.python, "-m", "ytdlp_tool", command_mode, url, "--output-dir", str(folder)]
+    if mode == "subtitle_clip":
+        source_id, query = json.loads(url)
+        source_job = ctx.db.execute(
+            "SELECT url FROM jobs WHERE update_id=? AND chat=? AND state='done' AND mode IN ('srt','translate','transcript','subs')",
+            (source_id, chat),
+        ).fetchone()
+        if not source_job or urlsplit(source_job[0]).hostname not in YOUTUBE_HOSTS:
+            raise ValueError("Choose a completed YouTube subtitle job in this chat")
+        source_folder = (ctx.root / "downloads" / str(source_id)).resolve()
+        manifest = source_folder / "delivery.json"
+        files = ([source_folder / name for name in json.loads(manifest.read_text(encoding="utf-8"))]
+                 if manifest.is_file() else sorted(source_folder.rglob("*.srt")))
+        subtitle = next((path for path in files if path.suffix.lower() == ".srt" and path.is_file()
+                         and path.resolve().is_relative_to(source_folder)), None)
+        if subtitle is None:
+            raise ValueError("This job has no timed SRT output")
+        cmd = [ctx.python, "-m", "ytdlp_tool", "subtitle", "clip", source_job[0],
+               str(subtitle), query, "--output-dir", str(folder)]
+        proc = _run_cli(cmd, 3600)
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or "Could not cut a clip")[-300:])
+        deliver_download(ctx, uid, chat, folder, [Path(path) for path in json.loads(proc.stdout)["files"]])
+        return None
+    if mode == "render_files":
+        video_id, subtitle_id, suffix = json.loads(url)
+        video = telegram_input(ctx, folder, json.dumps([video_id, ".video"]))
+        subtitle_file = telegram_input(ctx, folder, json.dumps([subtitle_id, suffix]))
+        cmd = [ctx.python, "-m", "ytdlp_tool", "subtitle", "render",
+               str(video), str(subtitle_file), "--output-dir", str(folder)]
+        proc = _run_cli(cmd, 3600)
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or "Render failed")[-300:])
+        deliver_download(ctx, uid, chat, folder, [Path(path) for path in json.loads(proc.stdout)["files"]])
+        return None
+    source = str(telegram_input(ctx, folder, url)) if mode in {"translate_file", "transcribe_file"} else url
+    if mode in {"translate", "translate_file"}:
+        cmd = [ctx.python, "-m", "ytdlp_tool", "subtitle", "translate", source, "--output-dir", str(folder)]
+        proc = _run_cli(cmd, 3600)
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or "Translation failed")[-300:])
+        names = [Path(path) for path in json.loads(proc.stdout)["files"]]
+        deliver_download(ctx, uid, chat, folder, names)
+        return None
+    cmd = [ctx.python, "-m", "ytdlp_tool", command_mode, source, "--output-dir", str(folder)]
+    if mode == "video_small":
+        cmd += ["--format-selector", "b[height<=360][ext=mp4]/b[height<=360]"]
     if command_mode in ("transcribe", "transcript", "ig-speech"):
         cmd += ["--model", "large-v3", "--model-dir", ctx.model_dir]
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
@@ -576,25 +709,44 @@ def _handle_download(ctx, uid, chat, mode, url):
         names = [p for p in names if p.suffix == "." + selected_ext]
     if not names:
         raise RuntimeError("No output files produced")
-    for path in names:
-        upload(ctx.token, chat, path)
+    deliver_download(ctx, uid, chat, folder, names)
     source = result.get("source")
     send(ctx.token, chat, f"Delivered #{uid}." + (f" Source: {source}." if source else ""))
     return None
 
 
+def deliver_download(ctx, uid, chat, folder, names, *, artifact_root=None):
+    if not names:
+        raise ValueError("No output files to deliver")
+    set_stage(ctx, uid, "sending files")
+    if artifact_root is None:
+        files = [str(path.resolve().relative_to(folder.resolve())) for path in names]
+        temporary = folder / "delivery.tmp"
+        temporary.write_text(json.dumps(files), encoding="utf-8")
+        temporary.replace(folder / "delivery.json")
+    for path in names:
+        upload(ctx.token, chat, path)
+
+
 def dispatch_job(ctx, uid, chat, mode, url):
     """Run one job. Returns a failure description for a partially failed job, else None."""
-    if mode == "status":
+    if mode == "cancel":
+        changed = ctx.db.execute(
+            "UPDATE jobs SET state='cancelled' WHERE update_id=? AND chat=? AND state='pending'",
+            (int(url), chat),
+        )
+        ctx.db.commit()
+        send(ctx.token, chat, f"Cancelled #{url}." if changed.rowcount else "That request is not queued.")
+    elif mode == "status":
         rows = ctx.db.execute(
-            "SELECT update_id,mode,state FROM jobs WHERE chat=? AND mode NOT IN "
-            "('status','help','invalid','ignored','choose','ig_choose','ig_story') "
+            "SELECT jobs.update_id,mode,state,stage FROM jobs LEFT JOIN job_progress USING(update_id) WHERE chat=? AND mode NOT IN "
+            "('status','help','invalid','ignored','choose','ig_choose','ig_story','cancel') "
             "ORDER BY update_id DESC LIMIT 5", (chat,),
         ).fetchall()
         send(ctx.token, chat, "\n".join(
             f"#{job_id} · {FORMAT_LABELS.get(kind, kind.replace('_', ' ').capitalize())} · "
-            f"{'queued' if state == 'pending' else state}"
-            for job_id, kind, state in rows
+            f"{'queued' if state == 'pending' else (stage or state) if state == 'running' else state}"
+            for job_id, kind, state, stage in rows
         ) or "No downloads yet. Send a link to get started.")
     elif mode == "help":
         send(ctx.token, chat, HELP_TEXT, keyboard=COMMAND_KEYBOARD)
@@ -633,6 +785,14 @@ def failure_notice(mode, exc):
             return "No recognizable spoken audio in this Instagram video."
         if "timed out" in detail:
             return "Instagram retrieval or speech recognition timed out."
+    if "403" in detail or "forbidden" in detail:
+        return "The source rejected the download (HTTP 403)."
+    if mode == "subtitle_clip" and any(term in detail for term in ("matching cue", "subtitle job", "no timed srt")):
+        return "No matching cue in that job. Use a completed YouTube SRT job and a phrase from its subtitles."
+    if "local ollama" in detail or "ytdlp_translation_model" in detail:
+        return "The local translation model is unavailable."
+    if "upload limit" in detail:
+        return "The result exceeds Telegram's upload limit."
     return "Job failed. Contact operator."
 
 
@@ -677,7 +837,7 @@ def process_job(ctx, job):
     try:
         binding = _delivery_job.set((ctx.db, uid))
         try:
-            with typing_indicator(ctx.token, chat, enabled=bool(url)):
+            with typing_indicator(ctx.token, chat, enabled=bool(url) and mode != "cancel"):
                 failure = dispatch_job(ctx, uid, chat, mode, url)
         finally:
             _delivery_job.reset(binding)
@@ -694,7 +854,18 @@ def process_job(ctx, job):
         ctx.db.commit()
         _log(f"job {uid} mode={mode} failed: {detail}")
         try:
-            send(ctx.token, chat, failure_notice(mode, exc))
+            delivered = ctx.db.execute(
+                "SELECT 1 FROM deliveries WHERE update_id=? AND method='sendDocument'", (uid,)
+            ).fetchone()
+            buttons = []
+            if mode in DOWNLOAD_MODES and not delivered and "upload limit" not in detail.lower():
+                buttons.append({"text": "Retry", "callback_data": f"job:retry:{uid}"})
+            if mode == "video" and "upload limit" in detail.lower():
+                buttons.append({"text": "Smaller video", "callback_data": f"job:small:{uid}"})
+            if buttons:
+                send(ctx.token, chat, failure_notice(mode, exc), keyboard={"inline_keyboard": [buttons]})
+            else:
+                send(ctx.token, chat, failure_notice(mode, exc))
         except Exception as send_exc:
             _log(f"job {uid}: could not notify chat ({type(send_exc).__name__})")
     ctx.db.commit()
@@ -759,7 +930,7 @@ def load_allowlist():
     return allowed
 
 
-INTERACTIVE_MODES = ("status", "help", "invalid", "ig_story", "choose", "ig_choose")
+INTERACTIVE_MODES = ("status", "cancel", "help", "invalid", "ig_story", "choose", "ig_choose")
 
 
 def next_job(db, *, interactive=None):

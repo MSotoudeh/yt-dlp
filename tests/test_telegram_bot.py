@@ -1,7 +1,16 @@
+import json
 import sqlite3
 
 import pytest
 from ytdlp_tool.telegram_bot import parse, ingest, setup, format_keyboard
+
+
+@pytest.fixture(autouse=True)
+def disable_typing_network(monkeypatch):
+    from contextlib import nullcontext
+    import ytdlp_tool.telegram_bot as bot
+
+    monkeypatch.setattr(bot, "typing_indicator", lambda *args, **kwargs: nullcontext())
 
 
 def test_parse():
@@ -65,7 +74,7 @@ def test_callback_queues_srt_only_once_for_link_owner():
         "chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "text": "https://youtu.be/a",
     }})
     reply = ingest(db, _cb(101, 7, 7, "fmt:srt:100"))
-    assert reply == "Format SRT selected."
+    assert reply == "Timed subtitles (SRT) queued as #101."
     assert db.execute("SELECT mode,url,state FROM jobs WHERE update_id=101").fetchone() == (
         "srt", "https://youtu.be/a", "pending",
     )
@@ -116,9 +125,10 @@ def test_bot_delivers_only_chosen_format_without_browsing_for_other(monkeypatch,
             folder = root / "downloads" / "111" / "captions"
             folder.mkdir(parents=True)
             (folder / ("native." + fmt)).write_text("valid text", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="Source: youtube_manual\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"files": [str(folder / ("native." + fmt))], "source": "youtube_manual"}), stderr="")
 
         monkeypatch.setattr(bot.subprocess, "run", fake_run)
+        monkeypatch.setattr(bot, "api", lambda *a, **kw: True)
         monkeypatch.setattr(bot, "send", lambda *a, **kw: None)
         monkeypatch.setattr(bot, "upload", lambda token, chat, path: delivered.append(path.suffix))
         monkeypatch.setenv("YTDL_TELEGRAM_BOT_TOKEN", "test-only")
@@ -173,7 +183,7 @@ def test_bot_inline_keyboard_offered_before_any_download(monkeypatch, tmp_path):
 IG_URL = "https://www.instagram.com/reel/ABC_def1/"
 
 
-def test_instagram_bare_link_routes_to_three_choice_keyboard():
+def test_instagram_command_routes_to_speech_keyboard():
     assert parse(IG_URL) == ("ig_caption", IG_URL)
     assert parse("/ig_choose " + IG_URL) == ("ig_choose", IG_URL)
     assert parse("https://instagram.com/stories/creator/123456789/") == ("ig_story", "https://instagram.com/stories/creator/123456789/")
@@ -195,7 +205,7 @@ def test_instagram_bare_link_routes_to_three_choice_keyboard():
     keyboard = format_keyboard(302, "instagram")
     buttons = [b for row in keyboard["inline_keyboard"] for b in row]
     assert [b["callback_data"] for b in buttons] == [
-        "fmt:ig_caption:302", "fmt:ig_txt:302", "fmt:ig_srt:302",
+        "fmt:ig_txt:302", "fmt:ig_srt:302",
     ]
 
 
@@ -208,7 +218,7 @@ def test_instagram_callback_enforces_owner_and_platform():
     }})
     assert "Invalid" in ingest(db, _cb(402, 80, 71, "fmt:ig_txt:401"))
     assert "Invalid" in ingest(db, _cb(403, 71, 71, "fmt:srt:401"))
-    assert ingest(db, _cb(404, 71, 71, "fmt:ig_srt:401")) == "Format IG_SRT selected."
+    assert ingest(db, _cb(404, 71, 71, "fmt:ig_srt:401")) == "Speech (SRT) queued as #404."
     assert db.execute("SELECT mode,url FROM jobs WHERE update_id=404").fetchone() == (
         "ig_srt", IG_URL,
     )
@@ -235,7 +245,7 @@ def test_instagram_keyboard_is_sent_without_download(monkeypatch, tmp_path):
         "bot", "--once", "--root", str(tmp_path), "--model-dir", str(tmp_path),
     ])
     bot.main()
-    assert sent[0]["keyboard"]["inline_keyboard"][0][0]["callback_data"] == "fmt:ig_caption:501"
+    assert sent[0]["keyboard"]["inline_keyboard"][0][0]["callback_data"] == "fmt:ig_txt:501"
 
 
 def test_instagram_job_runs_only_selected_cli_workflow(monkeypatch, tmp_path):
@@ -262,9 +272,10 @@ def test_instagram_job_runs_only_selected_cli_workflow(monkeypatch, tmp_path):
             ext = fmt or "txt"
             (output / ("result." + ext)).write_text("caption", encoding="utf-8")
             (output / "audio.mp3").write_text("not sent", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="Source: asr\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"files": [str(output / ("result." + ext))], "source": "asr"}), stderr="")
 
         monkeypatch.setattr(bot.subprocess, "run", fake_run)
+        monkeypatch.setattr(bot, "api", lambda *a, **kw: True)
         monkeypatch.setattr(bot, "send", lambda *a, **kw: None)
         monkeypatch.setattr(bot, "upload", lambda token, chat, path: sent_files.append(path.suffix))
         monkeypatch.setenv("YTDL_TELEGRAM_BOT_TOKEN", "test-only")
@@ -284,7 +295,7 @@ def test_instagram_job_runs_only_selected_cli_workflow(monkeypatch, tmp_path):
             assert db.execute("SELECT state FROM jobs").fetchone() == ("done",)
 
 
-def test_instagram_bare_link_queues_caption_immediately_no_buttons():
+def test_instagram_bare_link_queues_caption_and_records_speech_choice():
     from ytdlp_tool.telegram_bot import parse, ingest
     db = sqlite3.connect(":memory:")
     setup(db)
@@ -296,7 +307,7 @@ def test_instagram_bare_link_queues_caption_immediately_no_buttons():
         "from": {"id": 12}, "text": "See this " + url,
     }})
     assert db.execute("SELECT mode,url FROM jobs").fetchone() == ("ig_caption", url)
-    assert db.execute("SELECT COUNT(*) FROM format_choices").fetchone()[0] == 0
+    assert db.execute("SELECT selected FROM format_choices WHERE request_id=610").fetchone() == (None,)
 
 
 def test_story_link_is_recognized_and_does_not_download_media():

@@ -28,12 +28,14 @@ from .instagram import extract_post_caption, extract_spoken_text, download_insta
 from .x_twitter import download_post as download_x_post
 from .linkedin import download_post as download_linkedin_post
 from .subtitles import SubtitleUnavailableError
+from .subtitle_library import serve_library
+from .subtitle_workflow import load_cues, read_image_text, render_subtitle, translate_subtitle
 from .transcribe import TranscriptionError, transcribe_media
 from .transcript import get_preferred_transcript
 
 
 COMMANDS = {
-    "doctor", "batch", "search", "subs", "info", "formats", "video", "audio",
+    "subtitle", "doctor", "batch", "search", "subs", "info", "formats", "video", "audio",
     "thumbnail", "playlist", "clip", "comments", "transcribe", "transcript",
     "ig-caption", "ig-speech", "ig-media", "x-post", "li-post", "dch",
     "dch-start", "dch-status", "dch-worker",
@@ -79,6 +81,36 @@ def build_command_parser() -> argparse.ArgumentParser:
         description="Automation CLI built on yt-dlp",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    subtitle = sub.add_parser("subtitle", help="Translate or render subtitles locally")
+    subtitle_actions = subtitle.add_subparsers(dest="subtitle_action", required=True)
+    translate = subtitle_actions.add_parser("translate")
+    translate.add_argument("source")
+    translate.add_argument("--target", default="fa")
+    translate.add_argument("--source-language", default="auto")
+    translate.add_argument("--model")
+    translate.add_argument("--bilingual", action="store_true")
+    _add_output_dir(translate)
+    render = subtitle_actions.add_parser("render")
+    render.add_argument("video", type=Path)
+    render.add_argument("subtitle_file", type=Path)
+    render.add_argument("--hard", action="store_true")
+    _add_output_dir(render)
+
+    cue_clip = subtitle_actions.add_parser("clip", help="Download a clip using a matching subtitle cue")
+    cue_clip.add_argument("url")
+    cue_clip.add_argument("subtitle_file", type=Path)
+    cue_clip.add_argument("query")
+    cue_clip.add_argument("--occurrence", type=int, default=1)
+    _add_output_dir(cue_clip)
+
+    ocr = subtitle_actions.add_parser("ocr", help="Read visible text from a local image")
+    ocr.add_argument("image", type=Path)
+    ocr.add_argument("--language", default="fas+eng")
+    _add_output_dir(ocr)
+    library = subtitle_actions.add_parser("library", help="Search subtitle files in a local browser")
+    library.add_argument("--directory", type=Path, default=Path("output"))
+    library.add_argument("--port", type=int, default=8766)
 
     doctor = sub.add_parser("doctor", help="Check local media tools, model cache and browser bridge")
     doctor.add_argument("--model-dir", type=Path, default=Path("output/asr-models"))
@@ -257,6 +289,30 @@ def _json_files(paths, *, source=None, language=None, warnings=()):
 
 def _run_command(argv: list[str]) -> int:
     args = build_command_parser().parse_args(argv)
+
+    if args.command == "subtitle":
+        if args.subtitle_action == "library":
+            serve_library(args.directory, args.port)
+            return 0
+        if args.subtitle_action == "ocr":
+            path = read_image_text(args.image, Path(args.output_dir), language=args.language)
+        elif args.subtitle_action == "translate":
+            path = translate_subtitle(args.source, Path(args.output_dir), language=args.target,
+                                      source_language=args.source_language, model=args.model,
+                                      bilingual=args.bilingual)
+        elif args.subtitle_action == "clip":
+            query = args.query.casefold().strip()
+            matches = [cue for cue in load_cues(args.subtitle_file) if query in cue.text.casefold()]
+            if not query or not 1 <= args.occurrence <= len(matches):
+                raise ValueError(f"No matching cue at occurrence {args.occurrence}")
+            start, end = matches[args.occurrence - 1].time.split()[:3:2]
+            def seconds(timestamp):
+                hours, minutes, remainder = timestamp.replace(",", ".").split(":")
+                return str(int(hours) * 3600 + int(minutes) * 60 + float(remainder))
+            path = download_clip(args.url, seconds(start), seconds(end), args.output_dir).path
+        else:
+            path = render_subtitle(args.video, args.subtitle_file, Path(args.output_dir), hard=args.hard)
+        return _json_files([path])
 
     if args.command == "doctor":
         print(json.dumps({

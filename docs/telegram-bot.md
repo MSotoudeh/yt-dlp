@@ -54,3 +54,12 @@ Never commit token or reveal it in logs. The existing bot token remains in the p
 - Ops verification on 2026-11-05: real public video, gallery, GIF and text-only extraction; four bot jobs completed with a recorded test Telegram transport. Three additional live Telegram delivery jobs (native video, five-photo album, animated GIF, each with authored text) completed in the existing allowlisted private chat with SQLite state done and no error after fixing error-state reporting. Failed Telegram uploads now produce failed job status while retaining the authored text.
 
 LinkedIn links from the official `lnkd.in` shortener are resolved before extracting the public post. Share URLs are mapped to their public activity ID when LinkedIn exposes it.
+
+
+## Local subtitle and recovery commands
+
+- Choose **Persian subtitles** for a YouTube link or send `/translate URL`. The optional local translation model must be configured for the service.
+- Send an audio or video file for transcription, or send an SRT/VTT for Persian translation. Send the subtitle as a reply to a video to attach it as a subtitle track. Telegram's download limit still applies.
+- `/clip JOB_ID phrase` cuts the first matching cue of a completed YouTube subtitle job in the same chat.
+- `/status` displays the current stage for file jobs. `/cancel JOB_ID` cancels a queued job.
+- Eligible failures offer **Retry**. Existing prepared files can be reused when no document delivery was recorded. An oversized video offers **Smaller video**, which requests a source rendition at 360p or below.

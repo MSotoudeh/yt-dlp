@@ -203,3 +203,10 @@ Suggested first implementation slice: R1 + R2 on local SRT fixture, then source 
 ## 9. Verification and limitations of this document
 
 On 9 Dec code, task files, prior review and Ops JSON summaries were inspected. No new benchmark, cleanup, test-suite run, installation, service restart or live delivery is implied by writing this plan. Upstream code review is static; compatibility of local LLM models, all subtitle formats and runtime adapters still needs implementation/testing. Prior commitments recovered from repo and available chat history, not a claim that every historical conversation was exhaustively audited. Decisions added here without explicit owner selection: strict vs repair mode, schema, checkpoint fingerprints, resource defaults, proposed command names and priorities. Reassess them during implementation. Commit documents only; existing untracked files and runtime artifacts are not included.
+
+
+## گام اجرایی ۱۱ دسامبر ۲۰۲۶
+
+مسیر CLI برای ترجمهٔ محلی SRT/VTT و ترک یوتیوب، حفظ زمان‌بندی، checkpoint ترجمه، خروجی دوزبانه، جاسازی یا چسباندن زیرنویس، برش بر اساس عبارت، مرور متن روی loopback و OCR تصویر اضافه شد. بات ورودی فایل و جفت ویدئو/زیرنویس، ترجمه، برش، وضعیت مرحله‌ای، لغو کار در صف و تلاش دوباره را می‌پذیرد.
+
+موارد باز شامل اجرای مدل واقعی روی Ops، بازبینی انسانی کیفیت فارسی و نمونه‌گیری GPU، بازرسی ترک تعبیه‌شده و ورودی ASS، لغو کارِ در حال اجرا، ادامهٔ تحویل چندفایلی از آخرین فایل تأییدشده، و امکانات تاریخچه و پخش در رابط وب است. OCR فعلی تصویر محلی را می‌خواند. OCR زمان‌بندی‌دار ویدئو و آزمون زندهٔ تلگرام به پذیرش جدا نیاز دارند.
