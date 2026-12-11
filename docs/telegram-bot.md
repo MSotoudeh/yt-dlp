@@ -62,4 +62,4 @@ LinkedIn links from the official `lnkd.in` shortener are resolved before extract
 - Send an audio or video file for transcription, or send an SRT/VTT for Persian translation. Send the subtitle as a reply to a video to attach it as a subtitle track. Telegram's download limit still applies.
 - `/clip JOB_ID phrase` cuts the first matching cue of a completed YouTube subtitle job in the same chat.
 - `/status` displays the current stage for file jobs. `/cancel JOB_ID` cancels a queued job.
-- Eligible failures offer **Retry**. Existing prepared files can be reused when no document delivery was recorded. An oversized video offers **Smaller video**, which requests a source rendition at 360p or below.
+- Eligible failures offer **Retry**. Retry reuses prepared files and skips files with a confirmed receipt. A connection loss before Telegram acknowledges an upload can leave its delivery uncertain. An oversized video offers **Smaller video**, which requests a source rendition at 360p or below.

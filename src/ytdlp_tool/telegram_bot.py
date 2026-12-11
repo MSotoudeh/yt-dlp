@@ -283,6 +283,9 @@ def setup(db):
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (update_id INTEGER NOT NULL, message_id INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(update_id,message_id))")
     db.execute("CREATE TABLE IF NOT EXISTS jobs (update_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, mode TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', error TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS format_choices (request_id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, requester INTEGER NOT NULL, url TEXT NOT NULL, selected TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS file_deliveries (original_id INTEGER NOT NULL, "
+               "artifact TEXT NOT NULL, PRIMARY KEY(original_id,artifact))")
+    db.execute("CREATE TABLE IF NOT EXISTS delivery_roots (update_id INTEGER PRIMARY KEY, original_id INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS job_progress (update_id INTEGER PRIMARY KEY, stage TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS job_actions (original_id INTEGER, action TEXT, update_id INTEGER, PRIMARY KEY(original_id,action))")
     db.commit()
@@ -633,13 +636,17 @@ def _handle_download(ctx, uid, chat, mode, url):
         "SELECT original_id FROM job_actions WHERE update_id=? AND action='retry'", (uid,)
     ).fetchone()
     if previous:
-        prior_folder = _job_folder(ctx, previous[0])
+        previous_root = ctx.db.execute(
+            "SELECT original_id FROM delivery_roots WHERE update_id=?", (previous[0],),
+        ).fetchone()
+        original_id = previous_root[0] if previous_root else previous[0]
+        prior_folder = _job_folder(ctx, original_id)
         manifest = prior_folder / "delivery.json"
         if manifest.is_file():
             names = [prior_folder / name for name in json.loads(manifest.read_text(encoding="utf-8"))]
             if names and all(path.resolve().is_relative_to(prior_folder.resolve()) and path.is_file()
                              and path.stat().st_size for path in names):
-                deliver_download(ctx, uid, chat, folder, names, artifact_root=prior_folder)
+                deliver_download(ctx, uid, chat, folder, names, original_id=original_id)
                 return None
     command_mode = {
         "txt": "transcript", "srt": "transcript",
@@ -715,17 +722,27 @@ def _handle_download(ctx, uid, chat, mode, url):
     return None
 
 
-def deliver_download(ctx, uid, chat, folder, names, *, artifact_root=None):
+def deliver_download(ctx, uid, chat, folder, names, *, original_id=None):
     if not names:
         raise ValueError("No output files to deliver")
     set_stage(ctx, uid, "sending files")
-    if artifact_root is None:
-        files = [str(path.resolve().relative_to(folder.resolve())) for path in names]
+    root_id = uid if original_id is None else original_id
+    artifact_root = folder if original_id is None else _job_folder(ctx, root_id)
+    artifacts = [str(path.resolve().relative_to(artifact_root.resolve())) for path in names]
+    if original_id is None:
         temporary = folder / "delivery.tmp"
-        temporary.write_text(json.dumps(files), encoding="utf-8")
+        temporary.write_text(json.dumps(artifacts), encoding="utf-8")
         temporary.replace(folder / "delivery.json")
-    for path in names:
-        upload(ctx.token, chat, path)
+    ctx.db.execute("INSERT OR REPLACE INTO delivery_roots VALUES(?, ?)", (uid, root_id))
+    ctx.db.commit()
+    confirmed = {row[0] for row in ctx.db.execute(
+        "SELECT artifact FROM file_deliveries WHERE original_id=?", (root_id,),
+    )}
+    for path, artifact in zip(names, artifacts, strict=True):
+        if artifact not in confirmed:
+            upload(ctx.token, chat, path)
+            ctx.db.execute("INSERT OR IGNORE INTO file_deliveries VALUES(?, ?)", (root_id, artifact))
+            ctx.db.commit()
 
 
 def dispatch_job(ctx, uid, chat, mode, url):
@@ -854,11 +871,8 @@ def process_job(ctx, job):
         ctx.db.commit()
         _log(f"job {uid} mode={mode} failed: {detail}")
         try:
-            delivered = ctx.db.execute(
-                "SELECT 1 FROM deliveries WHERE update_id=? AND method='sendDocument'", (uid,)
-            ).fetchone()
             buttons = []
-            if mode in DOWNLOAD_MODES and not delivered and "upload limit" not in detail.lower():
+            if mode in DOWNLOAD_MODES and "upload limit" not in detail.lower():
                 buttons.append({"text": "Retry", "callback_data": f"job:retry:{uid}"})
             if mode == "video" and "upload limit" in detail.lower():
                 buttons.append({"text": "Smaller video", "callback_data": f"job:small:{uid}"})
