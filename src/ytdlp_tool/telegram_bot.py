@@ -803,7 +803,7 @@ def failure_notice(mode, exc):
         if "timed out" in detail:
             return "Instagram retrieval or speech recognition timed out."
     if mode == "li_post" and any(f"linkedin group post returned http {code}" in detail for code in (401, 403, 404)):
-        return "This LinkedIn group post is not publicly accessible. Sign-in or group membership may be required; the bot cannot download it anonymously."
+        return "This LinkedIn group post could not be retrieved publicly. It may require sign-in or membership, or no longer exist. Try a public repost or share the original file directly. No LinkedIn account is connected to this bot."
     if "403" in detail or "forbidden" in detail:
         return "The source rejected the download (HTTP 403)."
     if mode == "subtitle_clip" and any(term in detail for term in ("matching cue", "subtitle job", "no timed srt")):

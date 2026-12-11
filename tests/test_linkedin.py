@@ -242,6 +242,8 @@ def test_group_post_uses_exact_public_embed_and_reports_unavailable(monkeypatch)
     calls = []
     class Response:
         status_code = 404
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
     def get(url, **kwargs):
         calls.append(url)
         assert kwargs["allow_redirects"] is False
@@ -250,7 +252,7 @@ def test_group_post_uses_exact_public_embed_and_reports_unavailable(monkeypatch)
     assert li.validate_post_url(group) == "7536233312051433472"
     with pytest.raises(li.LinkedInError, match="group post.*404"):
         li.fetch_post(group)
-    assert calls == [embed]
+    assert calls == [embed, group]
     assert "group post" in bot.failure_notice("li_post", RuntimeError("LinkedIn group post returned HTTP 404"))
 
 def test_group_post_embed_requires_matching_group_identity(monkeypatch):
@@ -259,9 +261,57 @@ def test_group_post_embed_requires_matching_group_identity(monkeypatch):
     class Response:
         status_code = 200
         text = '<article data-activity-urn="urn:li:groupPost:25827-7536233312051433472"><p data-test-id="main-feed-activity-embed-card__commentary">Actual text</p></article>'
-        content = text.encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def iter_content(self, **kw): yield self.text.encode()
     monkeypatch.setattr(li.requests, "get", lambda *a, **kw: Response())
     assert li.fetch_post(group).text == "Actual text"
     Response.text = Response.text.replace("25827-", "25828-")
     with pytest.raises(li.LinkedInError, match="mismatch|unavailable"):
         li.fetch_post(group)
+
+
+def test_group_post_falls_back_to_public_permalink_when_embed_missing(monkeypatch):
+    from ytdlp_tool import linkedin as li
+    group = "https://www.linkedin.com/feed/update/urn:li:groupPost:42-7536233312051433472/"
+    calls = []
+    class Response:
+        def __init__(self, status, text=""):
+            self.status_code, self.text = status, text
+            self.content = text.encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def iter_content(self, **kw): yield self.content
+    def get(url, **kw):
+        calls.append(url)
+        assert kw["allow_redirects"] is False
+        assert "Cookie" not in kw["headers"]
+        if "/embed/" in url: return Response(404)
+        return Response(200, '<article data-activity-urn="urn:li:groupPost:42-7536233312051433472"><p data-test-id="main-feed-activity-embed-card__commentary">Public post</p></article>')
+    monkeypatch.setattr(li.requests, "get", get)
+    post = li.fetch_post(group + "?trk=share")
+    assert post.text == "Public post"
+    assert calls[-1] == group
+    assert len(calls) == 2
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_group_post_does_not_retry_access_denial_or_rate_limit(monkeypatch, status):
+    from ytdlp_tool import linkedin as li
+    calls = []
+    class Response:
+        status_code = status
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def get(url, **kw):
+        calls.append(url)
+        return Response()
+    monkeypatch.setattr(li.requests, "get", get)
+    with pytest.raises(li.LinkedInError, match=str(status)):
+        li.fetch_post("https://www.linkedin.com/feed/update/urn:li:groupPost:42-7536233312051433472/")
+    assert len(calls) == 1
+
+def test_group_post_rejects_mixed_articles():
+    from ytdlp_tool import linkedin as li
+    html = '<article data-activity-urn="urn:li:groupPost:42-7536233312051433472"><p data-test-id="main-feed-activity-embed-card__commentary">Target</p></article><article data-activity-urn="urn:li:groupPost:43-7536233312051433473"><p data-test-id="main-feed-activity-embed-card__commentary">Other</p></article>'
+    with pytest.raises(li.LinkedInError, match="mismatch|unavailable"):
+        li.parse_embed(html, "7536233312051433472", group_urn="urn:li:groupPost:42-7536233312051433472")
