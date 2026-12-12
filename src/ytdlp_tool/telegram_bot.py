@@ -14,7 +14,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+from .youtube_retry import classify_youtube_error
 from urllib.request import Request, urlopen
 
 MODES = {"audio", "video", "subs", "transcribe", "transcript", "choose", "txt", "srt",
@@ -44,7 +46,7 @@ def parse(text):
         return "status", ""
     if parts and parts[0].split("@")[0] in ("/help", "/start"):
         return "help", ""
-    if len(parts) == 1 and parts[0].startswith('https://'):
+    if len(parts) == 1 and parts[0].lower().startswith('https://'):
         try:
             host = urlsplit(parts[0]).hostname
         except ValueError:
@@ -61,6 +63,7 @@ def parse(text):
     try:
         u = urlsplit(parts[1])
         if mode in MODES and u.scheme == "https" and u.hostname in HOSTS and u.port in (None, 443) and not u.username and not u.password:
+            parts[1] = urlunsplit((u.scheme, u.netloc.lower(), u.path, u.query, u.fragment))
             if mode in {"choose", "txt", "srt", "transcript", "subs", "translate"} and u.hostname not in YOUTUBE_HOSTS:
                 return None
             if mode == "li_post":
@@ -706,7 +709,7 @@ def _handle_download(ctx, uid, chat, mode, url):
     cmd.append("--json")
     proc = _run_cli(cmd, 3600)
     if proc.returncode:
-        raise RuntimeError((proc.stderr or "processing failed")[-300:])
+        raise RuntimeError((proc.stderr or "processing failed").strip()[:2000])
     result = json.loads(proc.stdout)
     names = [Path(p) for p in result["files"]]
     if command_mode in ("transcribe", "transcript", "ig-speech"):
@@ -787,11 +790,16 @@ def dispatch_job(ctx, uid, chat, mode, url):
 def failure_notice(mode, exc):
     """User-facing text for a failed job. Deliberately generic: details stay in the job row and log."""
     detail = str(exc).lower()
-    if mode == "transcript":
-        if "timed out" in detail or "timeout" in detail:
-            return "YouTube transcript download timed out. Captions may exist; ASR was not run."
-        if "403" in detail or "429" in detail or "forbidden" in detail:
-            return "YouTube captions were blocked or rate-limited. ASR was not run."
+    if mode in {"transcript", "txt", "srt", "subs", "translate"}:
+        kind = classify_youtube_error(exc)
+        if kind in {"challenge", "authentication"}:
+            return "YouTube requested authentication. The bot uses public access only; no personal account cookies are used."
+        if kind == "unavailable":
+            return "This YouTube video is unavailable or access-restricted."
+        if kind in {"denied", "rate_limit"}:
+            return "YouTube retrieval was blocked or rate-limited. Please try again later."
+        if kind == "network":
+            return "YouTube retrieval timed out or encountered a temporary network/server error. Please try again later."
     elif mode in {"ig_caption", "ig_txt", "ig_srt"}:
         if any(term in detail for term in ("403", "429", "login", "private", "rate-limit", "forbidden")):
             return ("Instagram access denied or rate-limited. This bot supports only accessible public "
