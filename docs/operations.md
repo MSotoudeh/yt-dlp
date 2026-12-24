@@ -58,7 +58,7 @@ Logs never contain the bot token or message bodies. Job errors are limited to th
 | Bot silent, task state `Ready` | `Get-ScheduledTaskInfo` (last result), then `bot.log` tail. Start the task. |
 | `launcher failed: ... file missing` in `bot.log` | Recreate `telegram-token` / `allowed-chat-ids` under `C:\ProgramData\ytdlp-bot`. |
 | `getUpdates failed ... retrying` repeating | Network or Telegram outage; it recovers by itself and logs `recovered`. |
-| Job stuck `pending` in `jobs.sqlite` | The bot processes jobs one at a time; a long ASR job (up to 1 h timeout) blocks the queue. |
+| Job stuck `pending` in `jobs.sqlite` | One media worker handles downloads and ASR in order. Menus and /status run independently. After a restart, check interrupted deliveries before resubmitting. |
 | `YTDL_ALLOWED_CHAT_IDS='*' would let anyone ...` | A wildcard allowlist now needs `YTDL_ALLOW_PUBLIC_BOT=1`. Prefer real chat IDs. |
 
 ### Security notes
@@ -90,3 +90,9 @@ Ops was once 14 commits ahead of GitHub with no backup. Push regularly:
 git status -sb      # "ahead N" means unpushed work
 git push
 ```
+
+## Delivery records
+
+SQLite table `deliveries` stores the job ID, Telegram message ID and method for each acknowledged message, document or album item. A process interruption between Telegram accepting a message and the local commit leaves its delivery uncertain. Check the chat before repeating an interrupted job.
+
+On 2026-12-10, the bot's ASR environment was updated to yt-dlp 2026.12.6 and yt-dlp-ejs 0.9.0. YouTube extraction enables Node and Deno when available. Node 25.5.0 resolved the JavaScript challenge for the affected Shorts URL. The previous yt-dlp version was 2026.10.26 and can be restored with pip if necessary.

@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, download_range_func
 
+from .youtube_retry import extract_with_retry
+
 
 class MediaError(RuntimeError):
     """Raised when yt-dlp cannot complete a media operation."""
@@ -72,6 +74,7 @@ def validate_media_url(url: str) -> None:
 
 def _base_options(*, noplaylist: bool = True) -> dict:
     return {
+        "js_runtimes": {"deno": {}, "node": {}},
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -83,8 +86,7 @@ def _extract(url: str, options: dict | None = None, *, download: bool = False) -
     validate_media_url(url)
     merged = {**_base_options(), **(options or {})}
     try:
-        with YoutubeDL(merged) as ydl:
-            return ydl.extract_info(url, download=download)
+        return extract_with_retry(YoutubeDL, merged, url, download=download)
     except DownloadError as exc:
         raise MediaError(str(exc)) from exc
 

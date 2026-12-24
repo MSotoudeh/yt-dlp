@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import tempfile
 import shutil
 import time
 from urllib.parse import urlsplit
@@ -166,6 +167,7 @@ def download(
     *,
     item: int | None = None,
     format_selector: str = DEFAULT_FORMAT,
+    work_dir: Path | None = None,
 ) -> DchDownload:
     """Download all items of the page (or only ``item``, 1-based) and return the finished files."""
     url = validate_dch_url(url)
@@ -176,7 +178,7 @@ def download(
     token_seconds_left(token)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    before = _snapshot(destination)
+    destination = work_dir or Path(tempfile.mkdtemp(prefix="download-", dir=destination))
     extra = {
         "format": format_selector,
         "outtmpl": str(destination / "%(playlist_title)s [%(playlist_id)s]"
@@ -187,11 +189,11 @@ def download(
         extra["playlist_items"] = str(item)
     info = _extract(url, token, extra, download=True)
     created = sorted(
-        p for p in _snapshot(destination) - before
+        p for p in _snapshot(destination)
         if p.suffix.lower() not in {".part", ".ytdl", ".temp"} and p.stat().st_size > 0
     )
     if not created:
         raise DchError(
-            "yt-dlp finished but no new media file was found (already downloaded, or nothing was available)"
+            "yt-dlp finished without producing a media file in the work directory"
         )
     return DchDownload(paths=tuple(created), items=len(_entries(info)))

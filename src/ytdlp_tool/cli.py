@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import re
+import shutil
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -10,6 +13,7 @@ from . import dch, dch_host, dch_jobs
 from .downloader import SubtitleDownloadError, download_subtitle, inspect_video
 from .media import (
     MediaError,
+    validate_media_url,
     download_audio,
     download_clip,
     download_playlist,
@@ -24,12 +28,14 @@ from .instagram import extract_post_caption, extract_spoken_text, download_insta
 from .x_twitter import download_post as download_x_post
 from .linkedin import download_post as download_linkedin_post
 from .subtitles import SubtitleUnavailableError
+from .subtitle_library import serve_library
+from .subtitle_workflow import load_cues, read_image_text, render_subtitle, translate_subtitle
 from .transcribe import TranscriptionError, transcribe_media
 from .transcript import get_preferred_transcript
 
 
 COMMANDS = {
-    "subs", "info", "formats", "video", "audio",
+    "subtitle", "doctor", "batch", "search", "subs", "info", "formats", "video", "audio",
     "thumbnail", "playlist", "clip", "comments", "transcribe", "transcript",
     "ig-caption", "ig-speech", "ig-media", "x-post", "li-post", "dch",
     "dch-start", "dch-status", "dch-worker",
@@ -75,6 +81,45 @@ def build_command_parser() -> argparse.ArgumentParser:
         description="Automation CLI built on yt-dlp",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    subtitle = sub.add_parser("subtitle", help="Translate or render subtitles locally")
+    subtitle_actions = subtitle.add_subparsers(dest="subtitle_action", required=True)
+    translate = subtitle_actions.add_parser("translate")
+    translate.add_argument("source")
+    translate.add_argument("--target", default="fa")
+    translate.add_argument("--source-language", default="auto")
+    translate.add_argument("--model")
+    translate.add_argument("--bilingual", action="store_true")
+    _add_output_dir(translate)
+    render = subtitle_actions.add_parser("render")
+    render.add_argument("video", type=Path)
+    render.add_argument("subtitle_file", type=Path)
+    render.add_argument("--hard", action="store_true")
+    _add_output_dir(render)
+
+    cue_clip = subtitle_actions.add_parser("clip", help="Download a clip using a matching subtitle cue")
+    cue_clip.add_argument("url")
+    cue_clip.add_argument("subtitle_file", type=Path)
+    cue_clip.add_argument("query")
+    cue_clip.add_argument("--occurrence", type=int, default=1)
+    _add_output_dir(cue_clip)
+
+    ocr = subtitle_actions.add_parser("ocr", help="Read visible text from a local image")
+    ocr.add_argument("image", type=Path)
+    ocr.add_argument("--language", default="fas+eng")
+    _add_output_dir(ocr)
+    library = subtitle_actions.add_parser("library", help="Search subtitle files in a local browser")
+    library.add_argument("--directory", type=Path, default=Path("output"))
+    library.add_argument("--port", type=int, default=8766)
+
+    doctor = sub.add_parser("doctor", help="Check local media tools, model cache and browser bridge")
+    doctor.add_argument("--model-dir", type=Path, default=Path("output/asr-models"))
+    batch = sub.add_parser("batch", help="Download videos or playlists with a persistent download archive")
+    batch.add_argument("urls", nargs="+")
+    _add_output_dir(batch)
+    search = sub.add_parser("search", help="Search local SRT captions with timestamps")
+    search.add_argument("query")
+    search.add_argument("--directory", type=Path, default=Path("output"))
 
     subs = sub.add_parser("subs", help="List or download subtitles")
     subs.add_argument("url")
@@ -132,6 +177,8 @@ def build_command_parser() -> argparse.ArgumentParser:
     ig_speech.add_argument("--model-dir", type=Path, default=None)
     ig_speech.add_argument("--cpu-threads", type=int, default=8)
     _add_output_dir(ig_speech)
+    for command in (subs, video, audio, transcript, lipost, xpost, ig_speech):
+        command.add_argument("--json", action="store_true", help="Emit structured file results")
 
     transcribe = sub.add_parser("transcribe", help="Download audio and transcribe speech to TXT/SRT")
     transcribe.add_argument("source", help="HTTP(S) video URL or existing local media file")
@@ -141,6 +188,7 @@ def build_command_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--video", action="store_true", help="Also download original video")
     transcribe.add_argument("--cpu-threads", type=int, default=8)
     _add_output_dir(transcribe)
+    transcribe.add_argument("--json", action="store_true", help="Emit structured file results")
 
     thumb = sub.add_parser("thumbnail", help="Download thumbnail only")
     thumb.add_argument("url")
@@ -233,8 +281,72 @@ def _run_legacy(argv: list[str]) -> int:
     return 0
 
 
+def _json_files(paths, *, source=None, language=None, warnings=()):
+    print(json.dumps({"files": [str(path) for path in paths], "source": source,
+                      "language": language, "warnings": list(warnings)}, ensure_ascii=True))
+    return 0
+
+
 def _run_command(argv: list[str]) -> int:
     args = build_command_parser().parse_args(argv)
+
+    if args.command == "subtitle":
+        if args.subtitle_action == "library":
+            serve_library(args.directory, args.port)
+            return 0
+        if args.subtitle_action == "ocr":
+            path = read_image_text(args.image, Path(args.output_dir), language=args.language)
+        elif args.subtitle_action == "translate":
+            path = translate_subtitle(args.source, Path(args.output_dir), language=args.target,
+                                      source_language=args.source_language, model=args.model,
+                                      bilingual=args.bilingual)
+        elif args.subtitle_action == "clip":
+            query = args.query.casefold().strip()
+            matches = [cue for cue in load_cues(args.subtitle_file) if query in cue.text.casefold()]
+            if not query or not 1 <= args.occurrence <= len(matches):
+                raise ValueError(f"No matching cue at occurrence {args.occurrence}")
+            start, end = matches[args.occurrence - 1].time.split()[:3:2]
+            def seconds(timestamp):
+                hours, minutes, remainder = timestamp.replace(",", ".").split(":")
+                return str(int(hours) * 3600 + int(minutes) * 60 + float(remainder))
+            path = download_clip(args.url, seconds(start), seconds(end), args.output_dir).path
+        else:
+            path = render_subtitle(args.video, args.subtitle_file, Path(args.output_dir), hard=args.hard)
+        return _json_files([path])
+
+    if args.command == "doctor":
+        print(json.dumps({
+            "ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe"),
+            "asr_installed": importlib.util.find_spec("faster_whisper") is not None,
+            "model_dir": str(args.model_dir.resolve()),
+            "model_files_present": args.model_dir.is_dir() and any(args.model_dir.rglob("model.bin")),
+            "free_bytes": shutil.disk_usage(Path.cwd()).free,
+            "dch_bridge_ready": bool(dch_host.bridge_request({"op": "ping"}).get("ok")),
+        }, indent=2))
+        return 0
+
+    if args.command == "batch":
+        from yt_dlp import YoutubeDL
+
+        for url in args.urls:
+            validate_media_url(url)
+        directory = Path(args.output_dir).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        with YoutubeDL({"paths": {"home": str(directory)}, "ignoreerrors": True,
+                        "download_archive": str(directory / "download-archive.txt")}) as downloader:
+            return downloader.download(args.urls)
+
+    if args.command == "search":
+        if not args.directory.is_dir() or not args.query.strip():
+            raise ValueError("Supply a subtitle directory and a nonempty search term")
+        for path in sorted(args.directory.rglob("*.srt")):
+            for cue in re.split(r"\n\s*\n", path.read_text(encoding="utf-8-sig", errors="replace")):
+                lines = cue.strip().splitlines()
+                if len(lines) >= 3 and " --> " in lines[1]:
+                    words = " ".join(lines[2:])
+                    if args.query.casefold() in words.casefold():
+                        print(f"{path}\t{lines[1]}\t{words}")
+        return 0
 
     if args.command == "subs":
         if args.list_subtitles:
@@ -243,6 +355,8 @@ def _run_command(argv: list[str]) -> int:
         result = download_subtitle(
             args.url, args.lang, args.output_format, args.output_dir,
         )
+        if args.json:
+            return _json_files([result.path], source=result.source, language=result.language)
         print(f"Saved: {result.path}")
         print(f"Language: {result.language} ({result.source})")
         return 0
@@ -253,6 +367,8 @@ def _run_command(argv: list[str]) -> int:
             model_dir=args.model_dir, cpu_threads=args.cpu_threads,
             output_format=args.output_format,
         )
+        if args.json:
+            return _json_files(result.paths, source=result.source, language=result.language)
         for path in result.paths:
             print(f"Saved: {path}")
         print(f"Source: {result.source}")
@@ -261,6 +377,8 @@ def _run_command(argv: list[str]) -> int:
 
     if args.command == "li-post":
         result = download_linkedin_post(args.url, args.output_dir)
+        if args.json:
+            return _json_files([result.text_path, *result.media], warnings=result.warnings)
         print(f"Text: {result.text_path}")
         for path in result.media:
             print(f"Media: {path}")
@@ -270,6 +388,8 @@ def _run_command(argv: list[str]) -> int:
 
     if args.command == "x-post":
         result = download_x_post(args.url, args.output_dir)
+        if args.json:
+            return _json_files([result.text_path, *result.media], warnings=result.warnings)
         print(f"Text: {result.text_path}")
         for path in result.media:
             print(f"Media: {path}")
@@ -293,6 +413,8 @@ def _run_command(argv: list[str]) -> int:
             args.url, args.output_dir, args.output_format,
             model=args.model, model_dir=args.model_dir, cpu_threads=args.cpu_threads,
         )
+        if args.json:
+            return _json_files([result.path], source=result.source, language=result.language)
         print(f"Saved: {result.path}")
         print(f"Source: {result.source}")
         print(f"Language: {result.language}")
@@ -316,13 +438,17 @@ def _run_command(argv: list[str]) -> int:
         return 0
 
     if args.command == "video":
-        _print_file_result(download_video(args.url, args.output_dir, args.format_selector))
+        result = download_video(args.url, args.output_dir, args.format_selector)
+        if args.json:
+            return _json_files([result.path])
+        _print_file_result(result)
         return 0
 
     if args.command == "audio":
-        _print_file_result(download_audio(
-            args.url, args.output_dir, args.codec, args.quality,
-        ))
+        result = download_audio(args.url, args.output_dir, args.codec, args.quality)
+        if args.json:
+            return _json_files([result.path])
+        _print_file_result(result)
         return 0
 
     if args.command == "transcribe":
@@ -331,6 +457,11 @@ def _run_command(argv: list[str]) -> int:
             model_dir=args.model_dir, download_original_video=args.video,
             cpu_threads=args.cpu_threads,
         )
+        if args.json:
+            paths = [result.txt_path, result.srt_path, result.audio_path]
+            if result.video_path:
+                paths.append(result.video_path)
+            return _json_files(paths, source="asr", language=result.language)
         print(f"Text: {result.txt_path}")
         print(f"Subtitles: {result.srt_path}")
         print(f"Audio: {result.audio_path}")

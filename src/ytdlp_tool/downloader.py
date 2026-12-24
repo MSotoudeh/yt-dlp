@@ -6,7 +6,10 @@ from pathlib import Path
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
+from .youtube_retry import extract_with_retry
+
 from .subtitles import (
+    SubtitleUnavailableError,
     select_subtitle,
     validate_youtube_url,
     vtt_to_srt,
@@ -39,6 +42,7 @@ class DownloadResult:
 
 def _inspect_options() -> dict:
     return {
+        "js_runtimes": {"deno": {}, "node": {}},
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -50,8 +54,7 @@ def _inspect_options() -> dict:
 def inspect_video(url: str) -> SubtitleCatalog:
     validate_youtube_url(url)
     try:
-        with YoutubeDL(_inspect_options()) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = extract_with_retry(YoutubeDL, _inspect_options(), url, download=False)
     except DownloadError as exc:
         raise SubtitleDownloadError(str(exc)) from exc
 
@@ -108,21 +111,34 @@ def download_subtitle(
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 
-    try:
-        with YoutubeDL(_download_options(selected_language, source, destination)) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except DownloadError as exc:
-        raise SubtitleDownloadError(str(exc)) from exc
+    while True:
+        try:
+            info = extract_with_retry(YoutubeDL, _download_options(selected_language, source, destination), url, download=True)
+        except DownloadError as exc:
+            raise SubtitleDownloadError(str(exc)) from exc
 
-    source_path = _requested_filepath(info, selected_language)
+        source_path = _requested_filepath(info, selected_language)
+        content = source_path.read_text(encoding="utf-8")
+        # A header-only or empty published track is not usable. Try the
+        # original-language automatic track before falling back to local ASR.
+        if vtt_to_srt(content).strip():
+            break
+        source_path.unlink(missing_ok=True)
+        if source != "manual":
+            raise SubtitleUnavailableError("YouTube returned empty captions")
+        selected_language, source = select_subtitle(
+            {}, {key: None for key in catalog.automatic},
+            language, catalog.original_language,
+        )
+
     final_path = source_path
     if output_format == "txt":
         final_path = source_path.with_suffix(".txt")
-        final_path.write_text(vtt_to_text(source_path.read_text(encoding="utf-8")), encoding="utf-8")
+        final_path.write_text(vtt_to_text(content), encoding="utf-8")
         source_path.unlink()
     elif output_format == "srt":
         final_path = source_path.with_suffix(".srt")
-        final_path.write_text(vtt_to_srt(source_path.read_text(encoding="utf-8")), encoding="utf-8")
+        final_path.write_text(vtt_to_srt(content), encoding="utf-8")
         source_path.unlink()
 
     return DownloadResult(

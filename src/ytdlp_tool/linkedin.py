@@ -1,7 +1,7 @@
 """Public LinkedIn single-post text and attached media, without account credentials.
 
-Reads the public LinkedIn post Embed view (the user's post ID is the only
-variable in the fetched URL). Not an official API. No browser session/cookies,
+Reads public LinkedIn post Embed views and the exact group permalink when
+a group Embed is missing. Not an official API. No browser session/cookies,
 site protection bypass, content inference, OCR, or speech transcription.
 """
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import json
 import re
 
@@ -27,6 +27,7 @@ _FEED_PATH = re.compile(
     r"^/(?:embed/)?feed/update/urn:li:(?:activity|ugcPost|share):([0-9]{13,22})/?$",
     re.I,
 )
+_GROUP_PATH = re.compile(r"^/(?:embed/)?feed/update/urn:li:groupPost:([1-9][0-9]{0,20})-([1-9][0-9]{12,21})/?$", re.I)
 _MEDIA_HOSTS = {"media.licdn.com", "dms.licdn.com"}
 _LIMIT = 49 * 1024 * 1024
 _IMAGE_LIMIT = 10 * 1024 * 1024
@@ -73,6 +74,9 @@ def validate_post_url(url: str) -> str:
                 or parsed.port not in (None, 443) or parsed.username
                 or parsed.password or parsed.fragment):
             raise ValueError("Expected public HTTPS LinkedIn post URL")
+        group = _GROUP_PATH.fullmatch(parsed.path)
+        if group:
+            return group.group(2)
         match = _POSTS_PATH.fullmatch(parsed.path) or _FEED_PATH.fullmatch(parsed.path)
         if not match or not _POST_ID.fullmatch(match.group(1)):
             raise ValueError("Expected LinkedIn /posts/ or /feed/update/ activity link")
@@ -82,8 +86,10 @@ def validate_post_url(url: str) -> str:
 
 
 class _EmbeddedPostParser(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, group_urn: str | None = None):
         super().__init__(convert_charrefs=True)
+        self._group_urn = group_urn
+        self._article_depth = 0
         self.urns: list[str] = []
         self._text_active = False
         self._text_parts: list[str] = []
@@ -99,6 +105,9 @@ class _EmbeddedPostParser(HTMLParser):
         if tag == "article":
             urn = d.get("data-activity-urn") or ""
             self.urns.append(urn)
+            self._article_depth += 1
+        elif self._group_urn and not self._article_depth:
+            return
         elif tag == "p" and marker == "main-feed-activity-embed-card__commentary":
             self._text_active = True
         elif tag == "ul" and marker == "feed-images-content":
@@ -118,6 +127,12 @@ class _EmbeddedPostParser(HTMLParser):
                 pass
 
     def handle_endtag(self, tag):
+        if tag == "article":
+            self._article_depth = max(0, self._article_depth - 1)
+            if self._group_urn:
+                self._text_active = self._gallery_active = self._overlay_active = False
+        if self._group_urn and not self._article_depth:
+            return
         if tag == "p":
             self._text_active = False
         elif tag == "ul":
@@ -126,13 +141,16 @@ class _EmbeddedPostParser(HTMLParser):
             self._overlay_active = False
 
     def handle_data(self, data):
+        if self._group_urn and not self._article_depth:
+            return
         if self._text_active:
             self._text_parts.append(data)
         if self._overlay_active:
             self._overlay_parts.append(data)
 
-    def result(self, post_id: str) -> LinkedInPost:
-        if not any(u.endswith(":" + post_id) for u in self.urns):
+    def result(self, post_id: str, *, group_urn: str | None = None) -> LinkedInPost:
+        matches = self.urns == [group_urn] if group_urn else any(u.endswith(":" + post_id) for u in self.urns)
+        if not matches:
             raise LinkedInError("LinkedIn public post unavailable or activity mismatch")
         text = "".join(self._text_parts).strip()
         media: list[LinkedInMedia] = [
@@ -160,14 +178,86 @@ class _EmbeddedPostParser(HTMLParser):
         return LinkedInPost(post_id, text, tuple(media), tuple(warning))
 
 
-def parse_embed(source: str, post_id: str) -> LinkedInPost:
-    p = _EmbeddedPostParser()
+def parse_embed(source: str, post_id: str, *, group_urn: str | None = None) -> LinkedInPost:
+    p = _EmbeddedPostParser(group_urn=group_urn)
     p.feed(source)
-    return p.result(post_id)
+    return p.result(post_id, group_urn=group_urn)
+
+
+def resolve_post_url(url: str) -> str:
+    """Resolve a LinkedIn short link without following redirects to arbitrary hosts."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in {"lnkd.in", "www.lnkd.in"}:
+        validate_post_url(url)
+        return url
+    if (parsed.scheme != "https" or parsed.port not in (None, 443) or parsed.username
+            or parsed.password or parsed.fragment
+            or not re.fullmatch(r"/(?:p/)?[A-Za-z0-9_-]{1,100}/?", parsed.path)):
+        raise ValueError("Invalid LinkedIn short link")
+    try:
+        with requests.get(url, headers=_HEADERS, timeout=(8, 12), allow_redirects=False, stream=True) as response:
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                raise LinkedInError(f"LinkedIn short link did not redirect (HTTP {response.status_code})")
+            destination = urljoin(url, response.headers.get("Location", ""))
+    except requests.RequestException as exc:
+        raise LinkedInError("Could not resolve LinkedIn short link") from exc
+    validate_post_url(destination)
+    return destination
+
+
+def _fetch_group_post(group_urn: str, post_id: str) -> LinkedInPost:
+    # Only the two ordinary public routes for the exact same group post.
+    # A missing embed can mean embedding is unsupported, not that the post is private.
+    urls = (f"https://www.linkedin.com/embed/feed/update/{group_urn}",
+            f"https://www.linkedin.com/feed/update/{group_urn}/")
+    for index, resource in enumerate(urls):
+        try:
+            with requests.get(resource, headers=_HEADERS, timeout=(8, 25),
+                              allow_redirects=False, stream=True) as response:
+                status = response.status_code
+                if status == 404 and index == 0:
+                    continue
+                if status != 200:
+                    hint = "; membership or login may be required" if status in (401, 403, 404) else ""
+                    raise LinkedInError(f"LinkedIn group post returned HTTP {status}{hint}")
+                page = bytearray()
+                for chunk in response.iter_content(chunk_size=_CHUNK):
+                    page.extend(chunk)
+                    if len(page) > 3 * 1024 * 1024:
+                        raise LinkedInError("LinkedIn group post page too large")
+        except requests.RequestException as exc:
+            raise LinkedInError("Public LinkedIn group post could not be fetched") from exc
+        return parse_embed(page.decode("utf-8", errors="replace"), post_id, group_urn=group_urn)
+    raise LinkedInError("LinkedIn group post unavailable")
 
 
 def fetch_post(url: str) -> LinkedInPost:
-    post_id = validate_post_url(url)
+    resolved = resolve_post_url(url)
+    post_id = validate_post_url(resolved)
+    if re.search(r"(?:-share-|urn:li:share:)", urlsplit(resolved).path, re.I):
+        try:
+            with requests.get(resolved, headers=_HEADERS, timeout=(8, 25),
+                              allow_redirects=False, stream=True) as response:
+                if response.status_code != 200:
+                    raise LinkedInError(f"Public LinkedIn post returned HTTP {response.status_code}")
+                page = bytearray()
+                for chunk in response.iter_content(chunk_size=_CHUNK):
+                    page.extend(chunk)
+                    if len(page) > 3 * 1024 * 1024:
+                        raise LinkedInError("LinkedIn post page too large")
+        except requests.RequestException as exc:
+            raise LinkedInError("Public LinkedIn post could not be fetched") from exc
+        html = page.decode("utf-8", errors="replace")
+        match = re.search(
+            r'data-activity-urn="urn:li:activity:([0-9]{13,22})"[^>]*'
+            r'data-attributed-urn="urn:li:share:([0-9]{13,22})"', html,
+        )
+        if not match or match.group(2) != post_id:
+            raise LinkedInError("Could not identify the activity for this LinkedIn share")
+        post_id = match.group(1)
+    group = _GROUP_PATH.fullmatch(urlsplit(resolved).path)
+    if group:
+        return _fetch_group_post(f"urn:li:groupPost:{group.group(1)}-{post_id}", post_id)
     resource = f"https://www.linkedin.com/embed/feed/update/urn:li:activity:{post_id}"
     try:
         result = requests.get(

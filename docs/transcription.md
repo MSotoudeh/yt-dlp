@@ -65,3 +65,7 @@ Audio is retained for manual checking. Missing speech produces an error rather t
 - The model is downloaded once from Hugging Face; inference runs locally on CPU, without cloud ASR billing.
 - Long files require RAM because the input is decoded to in-memory PCM.
 - `subs` uses published YouTube subtitles; `transcribe` works on actual speech and supports other yt-dlp sites.
+
+## Optional GPU inference
+
+Set `YTDLP_ASR_DEVICE=auto` in the process environment to try CUDA int8/float16 first and retry on CPU int8 if device setup or inference fails. The default is `cpu`. On Windows the auto path checks the active Python environment for NVIDIA runtime DLLs. Hardware acceptance and model accuracy evaluation are pending.

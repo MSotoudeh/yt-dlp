@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -161,17 +162,28 @@ def start_job(
     job_id = make_job_id(url, mode, item, format_selector)
     job_dir = (root or jobs_root()) / job_id
 
+    destination = (output_dir or default_output_dir()).resolve()
     if (job_dir / "status.json").is_file():
         existing = read_status(job_id, root)
         if existing["state"] == "running":
             return {**existing, "duplicate": True}
         if existing["state"] == "done" and mode == "download":
-            return {**existing, "already_done": True}
+            paths = [Path(name) for name in existing.get("files", [])]
+            saved_spec = job_dir / "job.json"
+            try:
+                previous = json.loads(saved_spec.read_text(encoding="utf-8"))
+                if previous.get("output_dir") == str(destination) and paths and all(
+                    path.resolve().is_relative_to(destination) and path.stat().st_size > 0 and path.is_file()
+                    for path in paths
+                ):
+                    return {**existing, "already_done": True}
+            except (OSError, ValueError):
+                pass
 
     spec = {
         "job_id": job_id, "url": url, "mode": mode, "item": item,
         "format_selector": format_selector,
-        "output_dir": str((output_dir or default_output_dir()).resolve()),
+        "output_dir": str(destination),
         "timeout_seconds": int(timeout_seconds),
     }
     write_json_atomic(job_dir / "job.json", spec)
@@ -190,6 +202,8 @@ def start_job(
     try:
         proc = subprocess.Popen(command, **kwargs)  # noqa: S603 - fixed argv, no user input
         assert proc.stdin is not None
+        queued["pid"] = proc.pid
+        write_json_atomic(job_dir / "status.json", queued)
         proc.stdin.write((token + "\n").encode())
         proc.stdin.close()
     except OSError as exc:
@@ -198,8 +212,6 @@ def start_job(
         write_json_atomic(job_dir / "status.json", failed)
         return failed
     threading.Thread(target=proc.wait, daemon=True).start()  # reap the child so it never lingers as a zombie
-    queued["pid"] = proc.pid
-    write_json_atomic(job_dir / "status.json", queued)
     return queued
 
 
@@ -219,15 +231,31 @@ def run_worker(job_dir: str | Path, stdin=None) -> int:
     write_json_atomic(status_path, status)
     output_dir = Path(spec["output_dir"])
 
+    work_dir = None
+    final_lock = threading.Lock()
+    finished = False
+
     def finish(state: str, *, error: str | None = None, files=(), result=None) -> None:
         final = {**status, "state": state, "finished_at": _iso(_now()), "error": error,
                  "files": [str(p) for p in files], "result": result}
-        write_json_atomic(status_path, final)
+        nonlocal finished
+        with final_lock:
+            if state == "failed" and work_dir is not None:
+                _remove_partials(work_dir, since=started)
+            write_json_atomic(status_path, final)
+            finished = True
 
     def on_timeout() -> None:
-        _remove_partials(output_dir, since=started)
-        finish("failed", error=f"Timed out after {spec['timeout_seconds']} s; partial files were removed.")
-        os._exit(1)
+        with final_lock:
+            if finished:
+                return
+            if work_dir is not None:
+                _remove_partials(work_dir, since=started)
+            write_json_atomic(status_path, {
+                **status, "state": "failed", "finished_at": _iso(_now()),
+                "error": f"Timed out after {spec['timeout_seconds']} s.",
+            })
+            os._exit(1)
 
     watchdog = threading.Timer(spec["timeout_seconds"], on_timeout)
     watchdog.daemon = True
@@ -241,8 +269,10 @@ def run_worker(job_dir: str | Path, stdin=None) -> int:
                        "formats": i.formats, "best_height": i.best_height} for i in items]
             finish("done", result=result)
         else:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = Path(tempfile.mkdtemp(prefix=f"{spec['job_id']}-", dir=output_dir))
             outcome = dch.download(spec["url"], token, output_dir, item=spec["item"],
-                                   format_selector=spec["format_selector"])
+                                   format_selector=spec["format_selector"], work_dir=work_dir)
             missing = [p for p in outcome.paths if not p.is_file() or p.stat().st_size == 0]
             if missing:
                 raise dch.DchError("A reported output file is missing or empty; not marking the job done.")

@@ -177,3 +177,20 @@ The plugin is intentionally a thin invocation layer: the implementation remains 
 Useful future additions include authenticated/cookie workflows, batch jobs, richer playlist policies, SponsorBlock/chapter actions, archive management, and machine-oriented task manifests.
 
 Browser cookies are not read automatically; authenticated workflows should require explicit authorization.
+
+## Local workflows
+
+- `ytdlp-tool doctor --model-dir output/chatgpt/asr-models` reports executable paths, free disk space, model file presence and whether the DCH host responds to a ping.
+- `ytdlp-tool batch URL1 URL2 --output-dir library` downloads videos and playlists. Repeating the command with the same directory skips IDs in its download archive. The archive records successful downloads even if you later delete their files.
+- `ytdlp-tool search "عبارت" --directory library` prints the subtitle path, time range and text for each matching SRT cue.
+- Add `--json` to `subs` (download mode), `video`, `audio`, `transcribe`, `transcript`, `ig-speech`, `li-post` or `x-post` for file paths, language, source and warnings.
+
+
+## Local subtitle features
+
+- Translate an SRT, VTT or YouTube caption track using a model already installed in Ollama. Set `YTDLP_TRANSLATION_MODEL` or pass `--model`. The client connects only to `127.0.0.1:11434`. Use `--source-language fa` when a local source is already Persian and `--bilingual` for two lines of text per cue. Completed translation batches are cached under the output directory.
+- `ytdlp-tool subtitle translate lecture.srt --target fa --output-dir output`
+- `ytdlp-tool subtitle render lecture.mp4 lecture.fa.srt --output-dir output` adds a selectable subtitle track in MKV. Add `--hard` to burn the subtitle into the picture.
+- `ytdlp-tool subtitle clip YOUTUBE_URL lecture.srt PHRASE --occurrence 1` cuts the matching cue.
+- `ytdlp-tool subtitle library --directory output` serves subtitle search on loopback.
+- `ytdlp-tool subtitle ocr screenshot.png --language fas+eng` reads visible text using the local Tesseract executable and language files.
