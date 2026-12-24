@@ -74,6 +74,24 @@ def test_start_flow_token_goes_extension_to_worker_only(state):
     assert ext.requests[0]["type"] == "get_token" and ext.requests[0]["url"] == URL
 
 
+@pytest.mark.parametrize("open_tab", [
+    "https://www.digitalconcerthall.com/en/concert/11111",  # another concert
+    "https://www.digitalconcerthall.com/en/home",  # signed in, but not a downloadable page
+])
+def test_requested_url_wins_over_the_tab_the_token_came_from(state, open_tab):
+    ext = FakeExtension(lambda m: {"token": make_token(), "url": open_tab})
+    ext.host.worker_command = stub_worker(state)
+    response = ext.host.handle_request({"secret": ext.host.secret, "op": "start", "url": URL})
+    assert response["ok"] and response["url"] == URL
+
+
+def test_open_tab_is_used_when_no_url_is_requested(state):
+    ext = FakeExtension(lambda m: {"token": make_token(), "url": URL})
+    ext.host.worker_command = stub_worker(state)
+    response = ext.host.handle_request({"secret": ext.host.secret, "op": "start"})
+    assert response["ok"] and response["url"] == URL
+
+
 def test_requests_without_the_secret_are_refused(state):
     ext = FakeExtension(lambda m: {"token": make_token(), "url": URL})
     assert ext.host.handle_request({"op": "start", "url": URL}) == {"ok": False, "error": "unauthorized"}

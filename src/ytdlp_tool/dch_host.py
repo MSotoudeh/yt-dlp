@@ -149,7 +149,9 @@ class Host:
         answer = self.request_token(url)
         if answer.get("error"):
             return {"ok": False, "error": str(answer["error"])[:300]}
-        token, tab_url = answer.get("token"), answer.get("url")
+        # The token belongs to the account, so the extension may read it from any DCH tab. An explicitly
+        # requested URL therefore always wins; the tab's own URL only matters when none was given.
+        token, tab_url = answer.get("token"), url or answer.get("url")
         if not isinstance(token, str) or not token:
             return {"ok": False, "error": "Not signed in to Digital Concert Hall in this browser (no access token found)."}
         try:

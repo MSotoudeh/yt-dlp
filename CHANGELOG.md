@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+- Digital Concert Hall bridge: an explicitly requested URL is now always the one downloaded. Previously, when a different
+  page of the site was open, the job was started for that open page instead (or refused if it was not a concert page).
+
 ### Changed
 - Repository prepared for public readers: new README, CONTRIBUTING, SECURITY, MIT LICENSE, `docs/HISTORY.md`, docs index,
   English Digital Concert Hall guide (Persian kept as `docs/digital-concert-hall.fa.md`), CLI reference in `docs/cli-reference.md`.

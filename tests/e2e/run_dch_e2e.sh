@@ -49,7 +49,13 @@ grep -rq "$FAKE_TOKEN" "$YTDLP_DCH_STATE" && { echo "FAIL: token written to disk
 echo "$STATUS" | grep -q '"state": "running"' && { echo "FAIL: worker still running"; exit 1; }
 echo "OK: worker ran with the token from the browser; final state recorded; token not on disk"
 
-# 3) explicit URL, wrong site is refused before the browser is asked
+# 3) an explicit URL other than the open tab must start a job for the requested page
+OTHER="https://www.digitalconcerthall.com/en/concert/99999"
+python -m ytdlp_tool dch-start --list "$OTHER" | grep -q "\"url\": \"$OTHER\"" \
+  || { echo "FAIL: requested URL was replaced by the open tab"; exit 1; }
+echo "OK: requested URL wins over the open tab"
+
+# 4) explicit URL, wrong site is refused before the browser is asked
 if python -m ytdlp_tool dch-start https://evil.test/en/concert/1 2>"$WORK/err"; then echo "FAIL: evil URL accepted"; exit 1; fi
 grep -q "digitalconcerthall.com" "$WORK/err" && echo "OK: foreign URL refused"
 echo "E2E PASSED"
