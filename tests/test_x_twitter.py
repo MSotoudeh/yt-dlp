@@ -1,4 +1,5 @@
 """Contract tests for read-only X/Twitter single-post Telegram delivery."""
+import json
 import sqlite3
 import subprocess
 import sys
@@ -134,11 +135,12 @@ def test_bot_send_tweet_image_then_plain_text_no_txt(monkeypatch,tmp_path):
         bot.ingest(db,{"update_id":17,"message":{"chat":{"id":88,"type":"private"},"from":{"id":88},"text":PHOTO_LINK}})
     events=[]
     def fake_proc(cmd,**kwargs):
+        assert "--json" in cmd  # the bot reads warnings from the JSON result
         folder=tmp_path/"downloads"/"17"
         folder.mkdir(parents=True,exist_ok=True)
         (folder/"tweet-1990736788097556943.txt").write_text("The real written tweet",encoding="utf-8")
         (folder/"01.jpg").write_bytes(b"\xff\xd8\xff")
-        return subprocess.CompletedProcess(cmd,0,stdout="Media: 01.jpg\nText: tweet.txt",stderr="")
+        return subprocess.CompletedProcess(cmd,0,stdout=json.dumps({"warnings":[]}),stderr="")
     monkeypatch.setattr(bot.subprocess,"run",fake_proc)
     monkeypatch.setattr(bot,"send_native_media",lambda token,chat,paths:events.append(("media",len(paths))),raising=False)
     monkeypatch.setattr(bot,"send_caption_text",lambda token,chat,text:events.append(("text",text)))
@@ -159,10 +161,11 @@ def test_bot_text_only_tweet_and_media_download_failure(monkeypatch,tmp_path):
         bot.ingest(db,{"update_id":21,"message":{"chat":{"id":9,"type":"private"},"from":{"id":9},"text":TEXT_LINK}})
     events=[]
     def fake_proc(cmd,**kwargs):
+        assert "--json" in cmd  # the bot reads warnings from the JSON result
         folder=tmp_path/"downloads"/"21"
         folder.mkdir(parents=True,exist_ok=True)
         (folder/"tweet-20.txt").write_text("Text-only tweet",encoding="utf-8")
-        return subprocess.CompletedProcess(cmd,0,stdout="Text: tweet-20.txt",stderr="")
+        return subprocess.CompletedProcess(cmd,0,stdout=json.dumps({"warnings":[]}),stderr="")
     monkeypatch.setattr(bot.subprocess,"run",fake_proc)
     monkeypatch.setattr(bot,"send_native_media",lambda *args:pytest.fail("Text tweet has no media"),raising=False)
     monkeypatch.setattr(bot,"send_caption_text",lambda token,chat,text:events.append(text))

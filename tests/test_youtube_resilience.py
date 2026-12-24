@@ -1,7 +1,7 @@
 import pytest
 from yt_dlp.utils import DownloadError
 from ytdlp_tool import downloader, media, transcript, telegram_bot
-from ytdlp_tool.downloader import DownloadResult, SubtitleDownloadError
+from ytdlp_tool.downloader import SubtitleDownloadError
 
 URL = "https://youtu.be/AbC123"
 

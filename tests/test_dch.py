@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+from pathlib import Path
 import time
 
 import pytest
@@ -29,7 +30,6 @@ class FakeYDL:
     info = {}
     error = None
     files = ()
-    dest = None
 
     def __init__(self, options):
         self.options = options
@@ -46,8 +46,9 @@ class FakeYDL:
         if FakeYDL.error:
             raise FakeYDL.error
         if download:
+            work_dir = Path(self.options["outtmpl"]).parents[1]  # <work dir>/<concert>/<file>
             for relative in FakeYDL.files:
-                path = FakeYDL.dest / relative
+                path = work_dir / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"media")
         return FakeYDL.info
@@ -55,7 +56,7 @@ class FakeYDL:
 
 @pytest.fixture(autouse=True)
 def fake_ydl(monkeypatch):
-    FakeYDL.instances, FakeYDL.error, FakeYDL.files, FakeYDL.dest = [], None, (), None
+    FakeYDL.instances, FakeYDL.error, FakeYDL.files = [], None, ()
     FakeYDL.info = {
         "id": "56205",
         "entries": [
@@ -123,18 +124,20 @@ def test_list_items_uses_in_memory_token_only():
 
 def test_download_returns_finished_files_and_hides_token(tmp_path):
     token = make_token()
-    FakeYDL.files, FakeYDL.dest = ("56205 [56205]/01 - Symphony [56205-1].mp4",), tmp_path
+    FakeYDL.files = ("56205 [56205]/01 - Symphony [56205-1].mp4",)
+    (tmp_path / "other job.mp4").write_bytes(b"not ours")
     result = dch.download(URL, token, tmp_path, item=1)
-    assert [p.name for p in result.paths] == ["01 - Symphony [56205-1].mp4"]
+    assert [p.name for p in result.paths] == ["01 - Symphony [56205-1].mp4"]  # not the other job's file
+    assert result.paths[0].is_relative_to(tmp_path)
     options = FakeYDL.instances[0].options
     assert options["playlist_items"] == "1"
     assert options["cachedir"] is False
     assert token not in options["outtmpl"]
 
 
-def test_download_ignores_partial_files_and_reports_nothing_new(tmp_path):
-    FakeYDL.files, FakeYDL.dest = ("x/01 - A.mp4.part",), tmp_path
-    with pytest.raises(dch.DchError, match="no new media file"):
+def test_download_ignores_partial_files_and_reports_nothing_produced(tmp_path):
+    FakeYDL.files = ("x/01 - A.mp4.part",)
+    with pytest.raises(dch.DchError, match="without producing a media file"):
         dch.download(URL, make_token(), tmp_path)
 
 

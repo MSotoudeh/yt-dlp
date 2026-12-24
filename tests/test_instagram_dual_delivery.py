@@ -82,7 +82,7 @@ def test_caption_job_sends_media_then_text_and_no_txt_file(monkeypatch, tmp_path
 
     monkeypatch.setattr(bot.subprocess, "run", fake_run)
     monkeypatch.setattr(bot, "send_instagram_media", lambda token, chat, paths: output.append(("media",tuple(paths))), raising=False)
-    monkeypatch.setattr(bot, "send_caption_text", lambda token, chat, text: output.append(("text",text)))
+    monkeypatch.setattr(bot, "send_caption_text", lambda token, chat, text, **kw: output.append(("text",text)))
     monkeypatch.setattr(bot, "upload", lambda *args: pytest.fail("No txt document upload"))
     monkeypatch.setattr(bot, "send", lambda *a, **kw: output.append(("status",a[2])))
     monkeypatch.setenv("YTDL_TELEGRAM_BOT_TOKEN","test")

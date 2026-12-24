@@ -140,6 +140,7 @@ def test_worker_timeout_marks_failed_and_removes_partials(state, tmp_path):
     out.mkdir()
     spec = {"job_id": "abc127", "url": URL, "mode": "download", "item": None,
             "format_selector": "x", "output_dir": str(out), "timeout_seconds": 1}
+    (out / "other.mp4.part").write_bytes(b"someone else's")
     job_dir = state / "jobs" / "abc127"
     jobs.write_json_atomic(job_dir / "job.json", spec)
     program = (
@@ -147,7 +148,7 @@ def test_worker_timeout_marks_failed_and_removes_partials(state, tmp_path):
         "from pathlib import Path\n"
         "import ytdlp_tool.dch as dch, ytdlp_tool.dch_jobs as jobs\n"
         "def slow(*a, **k):\n"
-        f"    Path({str(out / 'x.mp4.part')!r}).write_bytes(b'partial')\n"
+        "    (k['work_dir'] / 'x.mp4.part').write_bytes(b'partial')\n"
         "    time.sleep(30)\n"
         "dch.download = slow\n"
         f"sys.exit(jobs.run_worker({str(job_dir)!r}))\n"
@@ -157,7 +158,8 @@ def test_worker_timeout_marks_failed_and_removes_partials(state, tmp_path):
     assert proc.returncode == 1
     status = json.loads((job_dir / "status.json").read_text())
     assert status["state"] == "failed" and "Timed out" in status["error"]
-    assert not (out / "x.mp4.part").exists()
+    assert not list(out.glob("abc127-*/*.part"))  # our own partials are gone
+    assert (out / "other.mp4.part").exists()  # another download's are not touched
 
 
 def test_status_validation_and_listing(state):

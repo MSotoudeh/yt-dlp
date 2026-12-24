@@ -5,6 +5,15 @@
 ### Fixed
 - Digital Concert Hall bridge: an explicitly requested URL is now always the one downloaded. Previously, when a different
   page of the site was open, the job was started for that open page instead (or refused if it was not a concert page).
+- Digital Concert Hall jobs: each download gets its own work directory, a very fast worker's final status is no longer
+  overwritten, and `already_done` is only reported while the finished files still exist.
+- Telegram: only one bot instance can poll at a time (file lock), and retried deliveries resume from confirmed receipts.
+
+### Added
+- Local subtitle workflows and library, YouTube retry with JavaScript runtimes, preference for native YouTube captions.
+- Telegram: typing activity, `/help` and `/status` buttons, retry and smaller-video actions, optional CUDA fallback.
+- LinkedIn short links, share activity IDs and public group posts.
+- GitHub Actions workflow running ruff and pytest on Linux and Windows.
 
 ### Changed
 - Repository prepared for public readers: new README, CONTRIBUTING, SECURITY, MIT LICENSE, `docs/HISTORY.md`, docs index,
