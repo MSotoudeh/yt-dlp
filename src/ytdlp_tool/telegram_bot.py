@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from .youtube_retry import classify_youtube_error
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 MODES = {"audio", "video", "subs", "transcribe", "transcript", "choose", "txt", "srt",
@@ -455,6 +456,14 @@ class JobContext:
     model_dir: str
 
 
+MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # same limit as upload()
+# Best quality whose published stream sizes fit one Telegram upload.
+FIT_UPLOAD_FORMAT = ("bv*[filesize<40M]+ba[filesize<8M]/b[filesize<48M]/"
+                     "bv*[filesize_approx<40M]+ba[filesize_approx<8M]/b[filesize_approx<48M]")
+CLI_TIMEOUT = 3600
+ASR_TIMEOUT = 3 * 3600  # large-v3 on the CPU needs more than an hour for a 50-minute recording
+
+
 def _run_cli(cmd, timeout):
     """Run one ytdlp_tool sub-command with UTF-8 output captured."""
     return subprocess.run(
@@ -707,7 +716,7 @@ def _handle_download(ctx, uid, chat, mode, url):
     if mode in ("txt", "srt", "ig_txt", "ig_srt"):
         cmd += ["--format", "srt" if mode.endswith("srt") else "txt"]
     cmd.append("--json")
-    proc = _run_cli(cmd, 3600)
+    proc = _run_cli(cmd, ASR_TIMEOUT if "--model" in cmd else CLI_TIMEOUT)
     if proc.returncode:
         raise RuntimeError((proc.stderr or "processing failed").strip()[:2000])
     result = json.loads(proc.stdout)
@@ -719,10 +728,30 @@ def _handle_download(ctx, uid, chat, mode, url):
         names = [p for p in names if p.suffix == "." + selected_ext]
     if not names:
         raise RuntimeError("No output files produced")
+    if mode == "video":
+        names = _fit_upload(ctx, chat, folder, url, names)
     deliver_download(ctx, uid, chat, folder, names)
     source = result.get("source")
     send(ctx.token, chat, f"Delivered #{uid}." + (f" Source: {source}." if source else ""))
     return None
+
+
+def _fit_upload(ctx, chat, folder, url, names):
+    """Replace a video over the upload limit by the best quality that fits; else keep the original."""
+    size = max(path.stat().st_size for path in names)
+    if size <= MAX_UPLOAD_BYTES:
+        return names
+    try:
+        proc = _run_cli([ctx.python, "-m", "ytdlp_tool", "video", url, "--output-dir", str(folder / "fit"),
+                         "--format-selector", FIT_UPLOAD_FORMAT, "--json"], CLI_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return names
+    smaller = [Path(p) for p in json.loads(proc.stdout)["files"]] if proc.returncode == 0 else []
+    if not smaller or any(path.stat().st_size > MAX_UPLOAD_BYTES for path in smaller):
+        return names
+    send(ctx.token, chat, f"The best quality is {size / 1_000_000:.0f} MB, above Telegram's 50 MB limit for bots. "
+                          "Sending the best version that fits.")
+    return smaller
 
 
 def deliver_download(ctx, uid, chat, folder, names, *, original_id=None):
@@ -789,6 +818,8 @@ def dispatch_job(ctx, uid, chat, mode, url):
 
 def failure_notice(mode, exc):
     """User-facing text for a failed job. Deliberately generic: details stay in the job row and log."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "Processing took longer than the time limit and was stopped. Try a shorter video."
     detail = str(exc).lower()
     if mode in {"transcript", "txt", "srt", "subs", "translate"}:
         kind = classify_youtube_error(exc)
@@ -1033,6 +1064,14 @@ def main():
         _poll(args, token, allowed, root)
 
 
+def _error_kind(exc):
+    """Token-free description of a network error, precise enough to tell its causes apart in the log."""
+    if isinstance(exc, HTTPError):
+        return f"HTTPError {exc.code}"  # 409 = a second poller or webhook, 5xx = Telegram
+    reason = getattr(exc, "reason", None)
+    return f"{type(exc).__name__}: {type(reason).__name__}" if isinstance(reason, Exception) else type(exc).__name__
+
+
 def _poll(args, token, allowed, root):
     poll_failures = 0
     _log("bot starting")
@@ -1066,7 +1105,7 @@ def _poll(args, token, allowed, root):
                     # restarts it a few times, so back off and retry in-process instead. Only the
                     # exception type is logged; urllib messages are not guaranteed token-free.
                     poll_failures += 1
-                    _log(f"getUpdates failed ({type(exc).__name__}, attempt {poll_failures}); retrying")
+                    _log(f"getUpdates failed ({_error_kind(exc)}, attempt {poll_failures}); retrying")
                     if args.once:
                         raise
                     time.sleep(min(60, 2 ** min(poll_failures, 6)))

@@ -12,6 +12,14 @@ IG_LINK = "https://www.instagram.com/reel/TEST123/"
 PHOTO_LINK = "https://www.instagram.com/p/TEST123/"
 
 
+@pytest.fixture(autouse=True)
+def no_network_metadata(monkeypatch):
+    def unavailable(*args):
+        raise ig.MediaError("public metadata denied")
+    monkeypatch.setattr(ig, "_public_post", unavailable)
+    monkeypatch.setattr(ig, "_load_instaloader_post", unavailable)
+
+
 def test_instagram_media_reel_prefers_yt_dlp_video(monkeypatch, tmp_path):
     from ytdlp_tool.media import FileResult
     sent = []

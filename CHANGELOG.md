@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- Instagram photo and mixed posts work again without login: Instagram stopped answering Instaloader's anonymous request, so
+  captions, photos and videos now come from yt-dlp's public metadata first (order kept, largest image). Instaloader and
+  gallery-dl remain as fallbacks.
+- Telegram: a video above the 50 MB bot limit is now sent in the best quality that fits, with a note, instead of failing.
+- Telegram: speech recognition may run for 3 hours instead of 1 (large-v3 on the CPU), and a timeout is no longer reported as a
+  YouTube problem. Polling errors in the log now include the HTTP status or network cause.
 - Digital Concert Hall bridge: an explicitly requested URL is now always the one downloaded. Previously, when a different
   page of the site was open, the job was started for that open page instead (or refused if it was not a concert page).
 - Digital Concert Hall jobs: each download gets its own work directory, a very fast worker's final status is no longer

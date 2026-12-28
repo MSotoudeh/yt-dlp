@@ -9,6 +9,14 @@ PHOTO_URL = "https://www.instagram.com/p/DelZ5g8l8Pr/"
 CAROUSEL_URL = "https://www.instagram.com/p/Dek_RAKjMDJ/"
 
 
+@pytest.fixture(autouse=True)
+def public_metadata_unavailable(monkeypatch):
+    """These tests cover the fallbacks, used only when yt-dlp's public metadata is unavailable."""
+    def unavailable(url):
+        raise MediaError("public metadata denied")
+    monkeypatch.setattr(ig, "_public_post", unavailable)
+
+
 def test_photo_caption_from_instaloader_does_not_touch_video_or_asr(monkeypatch, tmp_path):
     image_post = SimpleNamespace(typename="GraphImage", caption="Photo caption ✨\n#public")
     monkeypatch.setattr(ig, "_load_instaloader_post",

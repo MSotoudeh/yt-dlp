@@ -11,7 +11,9 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
-from .media import MediaError, inspect_media, download_video
+import requests
+
+from .media import MediaError, _extract, inspect_media, download_video
 from .transcribe import transcribe_media
 
 
@@ -45,11 +47,10 @@ def extract_post_caption(url: str, output_dir: str | Path = "output") -> Instagr
     shortcode = validate_instagram_url(url)
     if urlsplit(url).path.startswith("/p/"):
         try:
+            caption = _public_post(url).get("description")
+        except MediaError:
             _, post = _load_instaloader_post(shortcode)
             caption = post.caption
-        except MediaError:
-            # Public video posts may still work through yt-dlp.
-            caption = inspect_media(url).description
     else:
         caption = inspect_media(url).description
     if not isinstance(caption, str) or not caption.strip():
@@ -83,6 +84,70 @@ def extract_spoken_text(
 
 
 MEDIA_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm"})
+MAX_ITEMS = 20
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_BYTES = 49 * 1024 * 1024
+
+
+def _public_post(url: str) -> dict:
+    """Public post metadata from yt-dlp, anonymously, including photo-only items.
+
+    yt-dlp treats a photo as "no video formats" and normally raises, although the same public response
+    already holds the caption and the images; ``ignore_no_formats_error`` keeps them.
+    """
+    return _extract(url, {
+        "skip_download": True, "noplaylist": False, "ignore_no_formats_error": True,
+    }, download=False)
+
+
+def _download_photo(item: dict, path: Path) -> Path:
+    """Save the largest published rendition of a photo item."""
+    images = [t for t in item.get("thumbnails") or () if t.get("url")]
+    if not images:
+        raise MediaError("Instagram photo has no public image")
+    source = max(images, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))["url"]
+    if not _trusted_instagram_media_url(source):
+        raise MediaError("Instagram CDN media URL missing or untrusted")
+    try:
+        response = requests.get(source, timeout=(10, 45), allow_redirects=False)
+    except requests.RequestException as exc:
+        raise MediaError(f"Instagram photo could not be retrieved: {type(exc).__name__}") from exc
+    if response.status_code != 200:
+        raise MediaError(f"Instagram photo could not be retrieved (HTTP {response.status_code})")
+    if not response.content.startswith(b"\xff\xd8\xff") or len(response.content) > MAX_PHOTO_BYTES:
+        raise MediaError("Instagram image response is not a valid JPEG or is too large for Telegram")
+    path.write_bytes(response.content)
+    return path
+
+
+def _download_public_media(url: str, destination: Path) -> tuple[Path, ...]:
+    """Download every photo and video of a public post, in the author's order."""
+    info = _public_post(url)
+    album = info.get("entries") is not None
+    items = list(info["entries"]) if album else [info]
+    if not items or len(items) > MAX_ITEMS:
+        raise MediaError(f"Instagram album is empty or contains more than {MAX_ITEMS} items")
+    folder = destination / "public"
+    folder.mkdir(parents=True, exist_ok=True)
+    videos = [index for index, item in enumerate(items, 1) if item and item.get("formats")]
+    if videos:
+        options = {
+            "format": "bv*+ba/b", "merge_output_format": "mp4", "noplaylist": False,
+            "outtmpl": str(folder / ("%(playlist_index)02d.%(ext)s" if album else "01.%(ext)s")),
+        }
+        if album:
+            options["playlist_items"] = ",".join(map(str, videos))
+        _extract(url, options, download=True)
+    paths = []
+    for index, item in enumerate(items, 1):
+        if index not in videos:
+            paths.append(_download_photo(item or {}, folder / f"{index:02d}.jpg"))
+            continue
+        saved = [p for p in folder.glob(f"{index:02d}.*") if p.suffix.lower() in MEDIA_EXTENSIONS]
+        if len(saved) != 1 or not 0 < saved[0].stat().st_size <= MAX_VIDEO_BYTES:
+            raise MediaError("Instagram video is missing or too large for Telegram")
+        paths.append(saved[0])
+    return tuple(paths)
 
 
 def _download_gallery_media(url: str, destination: Path) -> tuple[Path, ...]:
@@ -124,6 +189,10 @@ def download_instagram_media(
         return (download_video(url, output / "video").path,)
 
     try:
+        return _download_public_media(url, output)
+    except MediaError as public_exc:
+        public_error = str(public_exc)
+    try:
         return _download_instaloader_media(url, output)
     except MediaError as instaloader_exc:
         instaloader_error = str(instaloader_exc)
@@ -137,7 +206,7 @@ def download_instagram_media(
         return _fallback_video_post(url, output)
     except MediaError as video_error:
         raise MediaError(
-            f"Instagram post unavailable anonymously: {instaloader_error}; "
+            f"Instagram post unavailable anonymously: {public_error}; instaloader: {instaloader_error}; "
             f"gallery: {gallery_error}; video: {video_error}"
         ) from video_error
 
