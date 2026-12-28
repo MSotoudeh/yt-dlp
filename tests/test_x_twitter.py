@@ -270,3 +270,89 @@ def test_absent_authored_text_with_media_reports_no_text_not_fabricated(monkeypa
     assert result.text == ""
     assert result.media == (tmp_path/"01.jpg",)
     assert result.text_path.read_text(encoding="utf-8") == ""
+
+
+def test_public_oembed_fallback_reports_partial_text_and_no_media(monkeypatch, tmp_path):
+    import ytdlp_tool.x_twitter as x
+
+    class Response:
+        def __init__(self, status, data=None):
+            self.status_code = status
+            self.data = data
+
+        def json(self):
+            return self.data
+
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        assert kw["allow_redirects"] is False
+        if url == x._SYNDICATION:
+            return Response(403)
+        assert url == x._OEMBED
+        assert kw["params"]["url"] == TEXT_LINK
+        return Response(200, {
+            "type": "rich", "url": TEXT_LINK,
+            "html": '<blockquote class="twitter-tweet"><p>hello &amp; world<br>line 2'
+                    '<blockquote><p>quoted text</p></blockquote></p>'
+                    '<a href="https://x.com/jack/status/20">date</a></blockquote>',
+        })
+
+    monkeypatch.setattr(x.requests, "get", get)
+    monkeypatch.setattr(x, "_gallery_public_attachments", lambda url, post: post)
+    result = x.download_post(TEXT_LINK + "?s=35", tmp_path)
+    assert result.text == "hello & world\nline 2"
+    assert result.media == ()
+    assert "text only" in result.warnings[0]
+    assert calls == [x._SYNDICATION, x._OEMBED]
+
+
+def test_public_oembed_wrong_post_rejected(monkeypatch):
+    import ytdlp_tool.x_twitter as x
+
+    class Response:
+        status_code = 403
+
+    class WrongPost:
+        status_code = 200
+
+        def json(self):
+            return {"type": "rich", "url": "https://x.com/other/status/21",
+                    "html": '<blockquote class="twitter-tweet"><p>wrong</p></blockquote>'}
+
+    monkeypatch.setattr(x.requests, "get", lambda url, **kw:
+                        Response() if url == x._SYNDICATION else WrongPost())
+    with pytest.raises(x.XError, match="unexpected post"):
+        x.fetch_post(TEXT_LINK)
+
+def test_gallery_public_media_matches_exact_post_and_preserves_embed_text(monkeypatch):
+    import ytdlp_tool.x_twitter as x
+    own = {"tweet_id": 20, "quote_id": 0, "retweet_id": 0,
+           "count": 1, "type": "video", "extension": "mp4", "source_id": 99}
+    rows = [
+        [2, own],
+        [3, "https://video.twimg.com/a/own.mp4", own],
+        [3, "https://video.twimg.com/a/quoted.mp4", dict(own, tweet_id=99)],
+        [3, "https://video.twimg.com/a/retweet.mp4", dict(own, retweet_id=99)],
+        [3, "https://example.com/evil.mp4", own],
+    ]
+    def run(cmd, **kw):
+        assert "--config-ignore" in cmd and "-j" in cmd
+        assert "extractor.twitter.quoted=false" in cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows))
+    monkeypatch.setattr(x.subprocess, "run", run)
+    p = x.XPost("20", "public caption", (), (), "oembed")
+    got = x._gallery_public_attachments(TEXT_LINK, p)
+    assert got.text == "public caption"
+    assert got.media == (x.XMedia("video", ("https://video.twimg.com/a/own.mp4",)),)
+    assert got.source == "gallery-public"
+    assert len(got.warnings) == 1 and "Caption" in got.warnings[0]
+
+
+def test_gallery_unavailable_retains_public_embed(monkeypatch):
+    import ytdlp_tool.x_twitter as x
+    monkeypatch.setattr(x.subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess([], 1, stdout=""))
+    p = x.XPost("20", "caption", (), ("text only",), "oembed")
+    assert x._gallery_public_attachments(TEXT_LINK, p) == p

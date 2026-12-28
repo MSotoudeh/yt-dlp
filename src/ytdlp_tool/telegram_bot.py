@@ -178,7 +178,7 @@ def send_caption_text(token, chat, caption, *, keyboard=None):
 
 def upload(token, chat, path):
     if path.stat().st_size > 49 * 1024 * 1024:
-        send(token, chat, "Output exceeds Telegram direct upload limit (50 MB): " + path.name)
+        send(token, chat, f"File: {path.name}\nFile size: {path.stat().st_size / 1_000_000:.2f} MB\nMaximum Telegram upload size: 50 MB.\nThis file exceeds the bot upload limit and cannot be sent.")
         raise ValueError("Output exceeds the bot upload limit")
     boundary = "ytdlp_" + uuid.uuid4().hex
     prefix = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat}\r\n"
@@ -537,7 +537,7 @@ def _handle_x_post(ctx, uid, chat, url):
             send(ctx.token, chat, "X media could not be delivered.")
     warnings = _warnings(proc)
     if warnings:
-        send(ctx.token, chat, "Some X media unavailable: " + "; ".join(warnings)[-300:])
+        send(ctx.token, chat, "X post notice: " + "; ".join(warnings)[-300:])
     written = text_files[0].read_text(encoding="utf-8").strip()
     if written:
         send_caption_text(ctx.token, chat, written)
