@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Fixed
+- X posts: when X's syndication endpoint refuses a request (HTTP 403), the text comes from the public oEmbed and the media from
+  gallery-dl for that exact post, without login; the bot says that the text may be incomplete.
 - Instagram photo and mixed posts work again without login: Instagram stopped answering Instaloader's anonymous request, so
   captions, photos and videos now come from yt-dlp's public metadata first (order kept, largest image). Instaloader and
   gallery-dl remain as fallbacks.
